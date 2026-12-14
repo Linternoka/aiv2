@@ -1,0 +1,8 @@
+{
+  "language": "standard",
+  "render": true,
+  "blocks": [
+    {"id": "greeting", "text": "おはようございます。", "voice": "akane"},
+    {"id": "thanks", "text": "ありがとうございます。", "voice": "aoi", "speed": 1.1}
+  ]
+}

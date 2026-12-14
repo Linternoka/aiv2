@@ -1,0 +1,5 @@
+[
+  {"op": "accent", "block": 0, "sentence": 0, "accent": 0, "up": 2},
+  {"op": "pause", "block": 0, "sentence": 0, "before_accent": 1, "kind": "short"},
+  {"op": "param", "block": 0, "speed": 1.1}
+]
