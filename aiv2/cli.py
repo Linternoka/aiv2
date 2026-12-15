@@ -9,16 +9,22 @@ import math
 import os
 import re
 import sys
-import wave
 from pathlib import Path
 
 from . import Aiv2Error, __version__
-from . import engine, project
+from . import audio, engine, project
 
 
 # ---------------------------------------------------------------------------
 # small helpers
 # ---------------------------------------------------------------------------
+
+class _ArgumentParser(argparse.ArgumentParser):
+    """Make usage errors follow the same JSON error contract as command errors."""
+
+    def error(self, message):
+        raise Aiv2Error("E_ARG", message)
+
 
 def _emit(obj: dict, compact: bool = False) -> None:
     try:
@@ -100,24 +106,6 @@ def _file_version(path: Path) -> str | None:
         return None
 
 
-def _wav_write(path: Path, pcm: bytes, sample_rate: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".partial")
-    try:
-        with wave.open(str(tmp), "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(sample_rate)
-            w.writeframes(pcm)
-        tmp.replace(path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-
-
 def _parse_block_list(value: str | None) -> list[int] | None:
     if value is None:
         return None
@@ -161,6 +149,69 @@ def _block_wav_names(blocks: list[dict], ids: list | None = None) -> list[str]:
     return names
 
 
+def _safe_stem(value: str | None, default: str) -> str:
+    s = (value or default).strip()
+    for ext in (".wav", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".txt", ".srt", ".json"):
+        if s.lower().endswith(ext):
+            s = s[:-len(ext)]
+            break
+    s = re.sub(r"[\\/:*?\"<>|\r\n\t]+", "_", s).strip(" .")
+    return s or default
+
+
+def _atomic_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise Aiv2Error("E_OUTPUT", f"cannot create directory for {path}: {exc}") from exc
+    tmp = path.with_name(path.name + ".partial")
+    try:
+        try:
+            tmp.write_text(text, encoding=encoding, newline="\n")
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise Aiv2Error("E_OUTPUT", f"cannot write {path}: {exc}") from exc
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _srt_time(seconds: float) -> str:
+    ms = int(round(max(0.0, seconds) * 1000.0))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _srt_cue_text(text: str) -> str:
+    """SRT ends a cue at a blank line; drop empty lines from multi-line block text."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.strip() for line in normalized.split("\n")]
+    lines = [line for line in lines if line]
+    return "\n".join(lines) if lines else " "
+
+
+def _ensure_parent(path: Path) -> None:
+    if path.parent:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise Aiv2Error("E_OUTPUT", f"cannot create directory for {path}: {exc}") from exc
+
+
+def _check_windows_path_components(path: Path, what: str) -> None:
+    """Reject trailing-dot/space components that Windows aliases to another file name."""
+    for part in re.split(r"[\\/]", str(path)):
+        if part in ("", ".", ".."):
+            continue
+        if part.endswith(".") or part.endswith(" "):
+            raise Aiv2Error("E_ARG", f"{what} path component must not end with a dot or space: {part!r}")
+
+
 # ---------------------------------------------------------------------------
 # commands
 # ---------------------------------------------------------------------------
@@ -190,9 +241,13 @@ def cmd_doctor(args) -> dict:
             r["editor_pid"] = s.editor_pid
             r["authenticated"] = True
             r["ready"] = True
+        r["ffmpeg"] = audio.have_ffmpeg()
+        r["ffprobe"] = audio.have_ffprobe()
         r["notes"] = [
             "The original A.I.VOICE2 Editor must stay running and authenticated while aiv2 runs.",
             "engine_supported=false means this Editor/engine build has not been verified; check before trusting output.",
+            "ffmpeg is optional for WAV export; non-WAV formats, resampling and stereo need it on PATH.",
+            "ffprobe is optional and only used to read encoded durations; otherwise PCM length is reported.",
         ]
         if not r["engine_supported"]:
             r["warning"] = "engine SHA differs from the verified build"
@@ -303,16 +358,8 @@ def cmd_render(args) -> dict:
     with engine.EngineSession() as sess:
         for bi, target in zip(wanted, targets):
             block = blocks[bi]
-            wrapper = project.project_imkana_wrapper(block)
-            if wrapper is None:
-                raise Aiv2Error("E_IMKANA", f"block {bi} has no imkana")
-            body = sess.decode_imkana(wrapper)
-            ch = project.character_for_block(block, chars)
-            p = project.slider_params(block, ch)
-            r = sess.synthesize_imkana(sess.make_wrapper(body, "plain"), ch["voice"], language="standard",
-                                       volume=p["volume"], rate=p["rate"], pitch=p["pitch"],
-                                       emphasis=p["emphasis"], styles=p["styles"])
-            _wav_write(target, r["pcm"], r["sample_rate"])
+            r, ch = _synthesize_one(sess, block, chars)
+            audio.write_wav(target, r["pcm"], r["sample_rate"])
             out_files.append({"block": bi, "path": _abs(target), "bytes": r["bytes"],
                               "duration_seconds": round(r["duration"], 4),
                               "sample_rate": r["sample_rate"], "channels": 1,
@@ -320,6 +367,232 @@ def cmd_render(args) -> dict:
     total = sum(f["duration_seconds"] for f in out_files)
     return {"ok": True, "project": _abs(args.project), "out_dir": _abs(outdir),
             "files": out_files, "total_duration_seconds": round(total, 4)}
+
+
+def _synthesize_one(sess, block: dict, chars: list[dict]):
+    wrapper = project.project_imkana_wrapper(block)
+    if wrapper is None:
+        raise Aiv2Error("E_IMKANA", "block has no imkana")
+    body = sess.decode_imkana(wrapper)
+    ch = project.character_for_block(block, chars)
+    p = project.slider_params(block, ch)
+    r = sess.synthesize_imkana(sess.make_wrapper(body, "plain"), ch["voice"], language="standard",
+                               volume=p["volume"], rate=p["rate"], pitch=p["pitch"],
+                               emphasis=p["emphasis"], styles=p["styles"])
+    return r, ch
+
+
+def cmd_export(args) -> dict:
+    """Headless full export: per-block or merged audio, formats and simple post-processing."""
+    fmt = args.format
+    if fmt not in audio.FORMATS:
+        raise Aiv2Error("E_ARG", f"unsupported export format: {fmt}")
+    if args.bitrate is not None and fmt in audio.LOSSLESS:
+        raise Aiv2Error("E_ARG", "--bitrate only applies to mp3/ogg/opus/m4a")
+    bitrate = audio.validate_bitrate(args.bitrate)
+    if args.sample_rate is not None and not (8000 <= args.sample_rate <= 192000):
+        raise Aiv2Error("E_ARG", "--sample-rate must be 8000..192000")
+    if args.layout == "files" and args.srt:
+        raise Aiv2Error("E_ARG", "--srt needs a merged output (--layout merged or both)")
+    for name in ("trim_head_ms", "trim_tail_ms", "trim_fade_ms", "lead_ms", "tail_ms", "gap_ms"):
+        if not math.isfinite(float(getattr(args, name))) or getattr(args, name) < 0:
+            raise Aiv2Error("E_ARG", f"--{name.replace('_', '-')} must be a non-negative number")
+        if getattr(args, name) > 3_600_000:
+            raise Aiv2Error("E_ARG", f"--{name.replace('_', '-')} is too large (max 3600000 ms)")
+    if args.trim_threshold < 0:
+        raise Aiv2Error("E_ARG", "--trim-threshold must be non-negative")
+    if not math.isfinite(args.gain_db) or not (-120.0 <= args.gain_db <= 120.0):
+        raise Aiv2Error("E_ARG", "--gain-db must be a finite number between -120 and 120")
+    if args.report is not None and not args.report.strip():
+        raise Aiv2Error("E_ARG", "--report must not be empty")
+    need_ffmpeg = (fmt != "wav" or (args.sample_rate is not None and args.sample_rate != 48000)
+                   or args.channels != 1)
+    if need_ffmpeg and not audio.have_ffmpeg():
+        raise Aiv2Error("E_FFMPEG", "this export needs ffmpeg on PATH (non-WAV format, resampling or stereo)")
+
+    doc = project.load_project(args.project)
+    chars = project.load_characters()
+    blocks = doc["textblocks"]
+    if args.blocks is None:
+        wanted = list(range(len(blocks)))
+    else:
+        wanted = []
+        for chunk in args.blocks:
+            part = _parse_block_list(chunk)
+            if part is None:
+                raise Aiv2Error("E_ARG", "--blocks must not be empty")
+            wanted.extend(part)
+    if len(set(wanted)) != len(wanted):
+        raise Aiv2Error("E_ARG", "--blocks lists a block more than once")
+    for bi in wanted:
+        if not (0 <= bi < len(blocks)):
+            raise Aiv2Error("E_ARG", f"--blocks includes out-of-range block {bi}")
+    if not wanted:
+        raise Aiv2Error("E_ARG", "no blocks selected")
+
+    outdir = Path(args.out_dir)
+    _check_windows_path_components(outdir, "--out-dir")
+    if outdir.exists() and not outdir.is_dir():
+        raise Aiv2Error("E_OUTPUT", f"--out-dir exists and is not a directory: {outdir}")
+    ext = audio.FORMATS[fmt]
+    per_targets = ([outdir / f"block_{bi:03d}.{ext}" for bi in wanted]
+                   if args.layout in ("files", "both") else [])
+    merged_stem = _safe_stem(args.merged_name, "merged")
+    merged_target = outdir / f"{merged_stem}.{ext}" if args.layout in ("merged", "both") else None
+    srt_target = outdir / f"{merged_stem}.srt" if args.srt else None
+    text_targets = []
+    if args.write_text:
+        text_targets += [t.with_suffix(".txt") for t in per_targets]
+        if merged_target is not None:
+            text_targets.append(merged_target.with_suffix(".txt"))
+    report_target = Path(args.report) if args.report else None
+    if report_target is not None:
+        _check_windows_path_components(report_target, "--report")
+    all_targets = per_targets + ([merged_target] if merged_target else []) + text_targets
+    if srt_target is not None:
+        all_targets.append(srt_target)
+    if report_target is not None:
+        all_targets.append(report_target)
+    resolved = [t.resolve() for t in all_targets]
+    if len(set(resolved)) != len(resolved):
+        raise Aiv2Error("E_ARG", "export output paths collide; change --merged-name / --report")
+    for t in all_targets:
+        _check_windows_path_components(t, "output")
+        if t.exists() and t.is_dir():
+            raise Aiv2Error("E_OUTPUT", f"output target is a directory: {t}")
+        if t.exists() and not args.force:
+            raise Aiv2Error("E_OUTPUT", f"output exists: {t}; choose another location or add --force")
+    try:
+        outdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise Aiv2Error("E_OUTPUT", f"cannot create --out-dir {outdir}: {exc}") from exc
+    if report_target is not None:
+        _ensure_parent(report_target)
+
+    processed = []
+    with engine.EngineSession() as sess:
+        for bi in wanted:
+            r, ch = _synthesize_one(sess, blocks[bi], chars)
+            sr = int(r["sample_rate"])
+            if processed and sr != processed[0]["sr"]:
+                raise Aiv2Error("E_AUDIO", "selected blocks have different native sample rates")
+            pcm = r["pcm"]
+            raw_dur = r["duration"]
+            trimmed = False
+            if args.trim_silence:
+                try:
+                    pcm = audio.trim_silence(pcm, sr, threshold=args.trim_threshold,
+                                             head_ms=args.trim_head_ms, tail_ms=args.trim_tail_ms,
+                                             fade_ms=args.trim_fade_ms)
+                except ValueError as exc:
+                    raise Aiv2Error("E_SILENCE", f"block {bi}: {exc} (threshold={args.trim_threshold})") from exc
+                trimmed = True
+            if args.lead_ms:
+                pcm = audio.silence_pcm(args.lead_ms, sr) + pcm
+            if args.tail_ms:
+                pcm = pcm + audio.silence_pcm(args.tail_ms, sr)
+            clipped = 0
+            if args.gain_db:
+                pcm, clipped = audio.apply_gain(pcm, args.gain_db)
+            processed.append({
+                "block": bi, "character": ch["name"], "pcm": pcm, "sr": sr,
+                "raw_duration": raw_dur, "duration": audio.pcm_seconds(pcm, sr),
+                "trimmed": trimmed, "clipped_samples": clipped,
+            })
+
+    warnings = []
+    for it in processed:
+        if it["clipped_samples"]:
+            warnings.append(f"block {it['block']}: gain clipped {it['clipped_samples']} samples (lower --gain-db)")
+    src_sr = processed[0]["sr"]
+    out_rate = args.sample_rate or src_sr
+    files = []
+    if per_targets:
+        for it, target in zip(processed, per_targets):
+            info = audio.encode_to(target, it["pcm"], src_sr, fmt,
+                                   sample_rate=args.sample_rate, channels=args.channels,
+                                   bitrate=bitrate)
+            files.append({
+                "block": it["block"], "path": info["path"], "bytes": info["bytes"],
+                "duration_seconds": info["duration_seconds"], "sample_rate": info["sample_rate"],
+                "channels": info["channels"], "source_duration_seconds": round(it["duration"], 4),
+                "duration_source": info.get("duration_source"),
+                "trimmed": it["trimmed"], "clipped_samples": it["clipped_samples"],
+            })
+    merged_info = None
+    timings = None
+    if merged_target is not None:
+        gap_frames = int(round(args.gap_ms * src_sr / 1000.0)) if args.gap_ms else 0
+        gap_pcm = b"\x00\x00" * gap_frames
+        pieces = []
+        cursor = 0
+        timings = []
+        for i, it in enumerate(processed):
+            frames = len(it["pcm"]) // 2
+            if i and gap_pcm:
+                pieces.append(gap_pcm)
+                cursor += gap_frames
+            start = cursor
+            end = start + frames
+            timings.append({"block": it["block"], "start_seconds": round(start / src_sr, 4),
+                            "end_seconds": round(end / src_sr, 4)})
+            cursor = end
+            pieces.append(it["pcm"])
+        merged_pcm = b"".join(pieces)
+        info = audio.encode_to(merged_target, merged_pcm, src_sr, fmt,
+                               sample_rate=args.sample_rate, channels=args.channels, bitrate=bitrate)
+        merged_info = {"path": info["path"], "bytes": info["bytes"],
+                       "duration_seconds": round(audio.pcm_seconds(merged_pcm, src_sr), 4),
+                       "encoded_duration_seconds": info["duration_seconds"],
+                       "duration_source": info.get("duration_source"),
+                       "sample_rate": info["sample_rate"], "channels": info["channels"]}
+    if (any(f.get("duration_source") == "pcm" for f in files)
+            or (merged_info is not None and merged_info.get("duration_source") == "pcm")):
+        warnings.append("ffprobe unavailable or failed: encoded durations are PCM estimates "
+                        "(container padding/delay may differ)")
+
+    text_files = []
+    if args.write_text and per_targets:
+        for it, target in zip(processed, per_targets):
+            text = blocks[it["block"]].get("text", "")
+            tpath = target.with_suffix(".txt")
+            _atomic_text(tpath, text if text.endswith("\n") else text + "\n")
+            text_files.append(_abs(tpath))
+    if args.write_text and merged_target is not None:
+        ttarget = merged_target.with_suffix(".txt")
+        joined = "\n".join(blocks[it["block"]].get("text", "").rstrip("\r\n") for it in processed) + "\n"
+        _atomic_text(ttarget, joined)
+        text_files.append(_abs(ttarget))
+    srt_path = None
+    if srt_target is not None and timings is not None:
+        cues = []
+        for i, t in enumerate(timings):
+            text = _srt_cue_text(blocks[t["block"]].get("text", ""))
+            cues.append(f"{i + 1}\n{_srt_time(t['start_seconds'])} --> {_srt_time(t['end_seconds'])}\n{text}\n")
+        _atomic_text(srt_target, "\n".join(cues))
+        srt_path = _abs(srt_target)
+
+    report = {
+        "ok": True, "project": _abs(args.project), "out_dir": _abs(outdir),
+        "format": fmt, "layout": args.layout, "bitrate": bitrate,
+        "sample_rate": out_rate, "channels": args.channels,
+        "total_speech_seconds": round(sum(it["duration"] for it in processed), 4),
+        "blocks": [{"block": it["block"], "character": it["character"],
+                    "raw_duration_seconds": round(it["raw_duration"], 4),
+                    "duration_seconds": round(it["duration"], 4),
+                    "trimmed": it["trimmed"], "clipped_samples": it["clipped_samples"]}
+                   for it in processed],
+        "files": files,
+        "merged": merged_info,
+        "timings": timings,
+        "text_files": text_files,
+        "srt": srt_path,
+        "warnings": warnings,
+    }
+    if report_target is not None:
+        report["report"] = _abs(report_target)
+        _atomic_text(report_target, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    return report
 
 
 def cmd_batch(args) -> dict:
@@ -350,7 +623,7 @@ def cmd_batch(args) -> dict:
                 raise Aiv2Error("E_OUTPUT", f"output exists: {t}; choose another --out-dir or add --force")
     language = manifest.get("language", "standard")
     if language != "standard":
-        raise Aiv2Error("E_ARG", "v1 only supports the standard Japanese dictionary")
+        raise Aiv2Error("E_ARG", "only the standard Japanese dictionary is supported")
     chars = project.load_characters()
     built = []
     outputs = []
@@ -366,7 +639,7 @@ def cmd_batch(args) -> dict:
             ch = project.resolve_voice(str(spec["voice"]), chars)
             block_language = spec.get("language", language)
             if block_language != "standard":
-                raise Aiv2Error("E_ARG", "v1 only supports the standard Japanese dictionary")
+                raise Aiv2Error("E_ARG", "only the standard Japanese dictionary is supported")
             b = project.build_block(sess, text=text, character=ch,
                                     volume=spec.get("volume"), speed=spec.get("speed"),
                                     pitch=spec.get("pitch"), emph=spec.get("emph"),
@@ -381,7 +654,7 @@ def cmd_batch(args) -> dict:
                                            language=block_language, volume=params["volume"],
                                            rate=params["rate"], pitch=params["pitch"],
                                            emphasis=params["emphasis"], styles=params["styles"])
-                _wav_write(wav_targets[i], r["pcm"], r["sample_rate"])
+                audio.write_wav(wav_targets[i], r["pcm"], r["sample_rate"])
                 rec.update({"wav": _abs(wav_targets[i]), "duration_seconds": round(r["duration"], 4),
                             "sample_rate": r["sample_rate"]})
             outputs.append(rec)
@@ -402,7 +675,7 @@ def _add_json_flag(p: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="aiv2", description="AI-friendly CLI for A.I.VOICE2 Editor (local, Windows).")
+    p = _ArgumentParser(prog="aiv2", description="AI-friendly CLI for A.I.VOICE2 Editor (local, Windows).")
     p.add_argument("--version", action="version", version=f"aiv2 {__version__}")
     p.add_argument("--json", action="store_true", help="JSON 输出（本来也是默认输出，保留此开关便于统一调用）")
     p.add_argument("--compact", action="store_true", help="输出单行 JSON（省 token）")
@@ -432,7 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--emph", type=float)
     sp.add_argument("--styles", help='JSON 风格的强度，如 {"J":0.2}')
     sp.add_argument("--language", choices=["standard"], default="standard",
-                    help="v1 only supports the standard Japanese dictionary")
+                    help="currently only the standard Japanese dictionary is supported")
     sp.add_argument("--encoding", choices=["plain", "basic"], default="plain")
     sp.add_argument("--force", action="store_true")
     _add_json_flag(sp)
@@ -465,14 +738,50 @@ def build_parser() -> argparse.ArgumentParser:
     _add_json_flag(sp)
     sp.set_defaults(func=cmd_batch)
 
+    sp = sub.add_parser(
+        "export",
+        help="导出成品音频：WAV/FLAC/MP3/OGG/Opus/M4A，逐块或合并，可裁静音、留白、增益、写文字/SRT",
+    )
+    sp.add_argument("project")
+    sp.add_argument("--out-dir", required=True)
+    sp.add_argument("--blocks", action="append",
+                    help="逗号分隔的块下标，默认全部；可重复给出，合并按给定顺序")
+    sp.add_argument("--format", choices=list(audio.FORMATS), default="wav")
+    sp.add_argument("--layout", choices=["files", "merged", "both"], default="files",
+                    help="files=逐块文件（默认）；merged=一个合并文件；both=两种都要")
+    sp.add_argument("--merged-name", default="merged", help="合并音频的文件名主体（默认 merged）")
+    sp.add_argument("--bitrate", help="有损格式码率，如 192k；默认 mp3 192k / ogg 160k / opus 128k / m4a 192k")
+    sp.add_argument("--sample-rate", type=int, help="输出采样率，默认与引擎一致（48000）")
+    sp.add_argument("--channels", type=int, choices=[1, 2], default=1)
+    sp.add_argument("--trim-silence", action="store_true", help="按阈值裁掉每块首尾静音并做淡入淡出")
+    sp.add_argument("--trim-threshold", type=int, default=400, help="静音阈值（16-bit 样本绝对值，默认 400）")
+    sp.add_argument("--trim-head-ms", type=float, default=30.0)
+    sp.add_argument("--trim-tail-ms", type=float, default=100.0)
+    sp.add_argument("--trim-fade-ms", type=float, default=8.0)
+    sp.add_argument("--lead-ms", type=float, default=0.0, help="每块开头补的静音毫秒")
+    sp.add_argument("--tail-ms", type=float, default=0.0, help="每块结尾补的静音毫秒")
+    sp.add_argument("--gap-ms", type=float, default=0.0, help="合并时块与块之间补的静音毫秒")
+    sp.add_argument("--gain-db", type=float, default=0.0, help="对所有块统一施加的增益（dB）")
+    sp.add_argument("--write-text", action="store_true", help="为每个输出音频另写同名 .txt 台词")
+    sp.add_argument("--srt", action="store_true", help="按合并时间轴写同名 .srt 字幕（需 merged/both）")
+    sp.add_argument("--report", help="把完整 JSON 报告另存到该路径")
+    sp.add_argument("--force", action="store_true")
+    _add_json_flag(sp)
+    sp.set_defaults(func=cmd_export)
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
+    except Aiv2Error as exc:
+        _emit({"ok": False, "error": {"code": exc.code, "message": exc.message}},
+              "--compact" in raw_argv)
+        return 2
     try:
         result = args.func(args)
     except Aiv2Error as exc:

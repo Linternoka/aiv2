@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """aiv2 — a small AI-friendly CLI for A.I.VOICE2 Editor."""
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 class Aiv2Error(Exception):
