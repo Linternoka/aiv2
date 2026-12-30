@@ -70,9 +70,10 @@ def silence_pcm(ms: float, sample_rate: int) -> bytes:
     return b"\x00\x00" * frames
 
 
-def trim_silence(pcm: bytes, sample_rate: int, *, threshold: int = 400,
-                 head_ms: float = 30, tail_ms: float = 100, fade_ms: float = 8) -> bytes:
-    """Trim leading/trailing silence (|sample| > threshold) and fade the edges."""
+def trim_silence_info(pcm: bytes, sample_rate: int, *, threshold: int = 400,
+                      head_ms: float = 30, tail_ms: float = 100,
+                      fade_ms: float = 8) -> tuple[bytes, int, int]:
+    """Trim leading/trailing silence and fade; return (pcm, start_frame, end_frame)."""
     arr = _as_short_array(pcm)
     n = len(arr)
     first = next((i for i, x in enumerate(arr) if abs(x) > threshold), None)
@@ -91,7 +92,14 @@ def trim_silence(pcm: bytes, sample_rate: int, *, threshold: int = 400,
             y[i] = int(round(y[i] * k))
             j = len(y) - 1 - i
             y[j] = int(round(y[j] * k))
-    return _from_short_array(y)
+    return _from_short_array(y), start, end
+
+
+def trim_silence(pcm: bytes, sample_rate: int, *, threshold: int = 400,
+                 head_ms: float = 30, tail_ms: float = 100, fade_ms: float = 8) -> bytes:
+    """Trim leading/trailing silence (|sample| > threshold) and fade the edges."""
+    return trim_silence_info(pcm, sample_rate, threshold=threshold, head_ms=head_ms,
+                             tail_ms=tail_ms, fade_ms=fade_ms)[0]
 
 
 def apply_gain(pcm: bytes, db: float) -> tuple[bytes, int]:

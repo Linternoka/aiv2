@@ -45,6 +45,14 @@ class AudioTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audio.trim_silence(b"\x00\x00" * 100, 48000, threshold=400)
 
+    def test_trim_silence_info_reports_kept_range(self):
+        sr = 1000
+        x = [0] * 100 + [1000] * 200 + [0] * 100
+        y, start, end = audio.trim_silence_info(pcm(x), sr, threshold=400,
+                                                 head_ms=0, tail_ms=0, fade_ms=0)
+        self.assertEqual((start, end), (100, 300))
+        self.assertEqual(samples(y), [1000] * 200)
+
     def test_apply_gain_and_clipping_count(self):
         y, clipped = audio.apply_gain(pcm([100, -100, 0]), 6.0206)
         self.assertEqual(clipped, 0)

@@ -126,6 +126,41 @@ class CliContractTests(unittest.TestCase):
             ["export", "p.aieprojx", "--out-dir", "out", "--blocks", "2", "--blocks", "0"])
         self.assertEqual(ns.blocks, ["2", "0"])
 
+    def test_sentence_srt_requires_srt(self):
+        rc, out = run_main(["export", "p.aieprojx", "--out-dir", "out",
+                            "--srt-level", "sentence", "--compact"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out["error"]["code"], "E_ARG")
+
+    def test_language_and_dict_argument_validation(self):
+        rc, out = run_main(["new", "--voice", "x", "--out", "x", "--language", "english"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out["error"]["code"], "E_ARG")
+        rc, out = run_main(["new", "--voice", "x", "--out", "x",
+                            "--dict", "a.wdic", "--no-dict"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(out["error"]["code"], "E_ARG")
+        ns = cli.build_parser().parse_args(
+            ["new", "--voice", "x", "--out", "x", "--language", "kansai", "--dict", "a.wdic"])
+        self.assertEqual(ns.language, "kansai")
+        self.assertEqual(ns.dict, "a.wdic")
+        self.assertFalse(ns.no_dict)
+
+    def test_split_text_sentences(self):
+        self.assertEqual(
+            cli._split_text_sentences("こんにちは。さようなら。"),
+            ["こんにちは。", "さようなら。"])
+        self.assertEqual(
+            cli._split_text_sentences("『すごい！2026』では、すごいです。"),
+            ["『すごい！", "2026』では、すごいです。"])
+        self.assertEqual(
+            cli._split_text_sentences("「本当？」次の文。"),
+            ["「本当？」", "次の文。"])
+        self.assertEqual(
+            cli._split_text_sentences("なまむぎ、なまごめ、なまたまご……"),
+            ["なまむぎ、なまごめ、なまたまご……"])
+        self.assertEqual(cli._split_text_sentences("  "), [])
+
 
 if __name__ == "__main__":
     unittest.main()

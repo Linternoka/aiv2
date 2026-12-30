@@ -8,6 +8,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -324,6 +325,186 @@ class OpTests(unittest.TestCase):
                 {"op": "accent", "block": 0, "sentence": 0, "accent": 99, "up": 1},
             ])
         self.assertEqual(doc, snapshot)
+
+
+class _FakeSession:
+    def decode_imkana(self, wrapper):
+        return copy.deepcopy(wrapper["body"])
+
+    def make_wrapper(self, body, encryption, header=None):
+        h = dict(header or {"contentType": "imkana", "version": [1, 0, 0]})
+        h["encryption"] = encryption
+        return {"header": h,
+                "body": copy.deepcopy(body) if encryption == "plain" else "fake"}
+
+
+class NewOpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.base = fixture("decoded_02.json")
+        cls.short = fixture("decoded_07.json")
+
+    def _doc(self, texts):
+        blocks = []
+        for text in texts:
+            wrapper = {"header": {"contentType": "imkana", "version": [1, 0, 0],
+                                  "encryption": "plain"},
+                       "body": copy.deepcopy(self.base)}
+            blocks.append({"engine": "AITalk", "character": "dummy", "text": text,
+                           "imkana": json.dumps(wrapper), "tuning": {},
+                           "characterForReconstruction": {"voice": "dummy"}})
+        return {"version": "3.1", "textblocks": blocks}
+
+    def test_ending_maps_codes_and_summary(self):
+        body = copy.deepcopy(self.base)
+        r = project._op_ending(body, {"sentence": 0, "type": "question"})
+        self.assertEqual(body["sentences"][0]["eos"], "R")
+        self.assertEqual(r["eos"], ["H", "R"])
+        self.assertEqual(r["ending"], "question")
+        project._op_ending(body, {"sentence": 0, "type": "assertion"})
+        self.assertEqual(body["sentences"][0]["eos"], "A")
+        summ = project.summarize_body(body)["sentences"][0]
+        self.assertEqual(summ["ending"], "assertion")
+        with self.assertRaises(Aiv2Error):
+            project._op_ending(body, {"sentence": 0, "type": "shout"})
+
+    def test_edge_pause_roundtrip(self):
+        body = copy.deepcopy(self.base)
+        r = project._op_pause(body, {"sentence": 0, "at": "start", "kind": "any", "ms": 500})
+        self.assertEqual(r["position"], 0)
+        self.assertIn("(SILENCE msec=500)", control_at(body, 0)["tags"])
+        # existing tags at position 0 stay
+        self.assertIn("(VOLUME abslevel=1.0)", control_at(body, 0)["tags"])
+        r = project._op_pause(body, {"sentence": 0, "at": "end", "kind": "any", "ms": 700})
+        self.assertEqual(r["position"], len(body["sentences"][0]["timeline"]) - 2)
+        summ = project.summarize_body(body)["sentences"][0]
+        self.assertEqual(summ["start_pause_ms"], 500)
+        self.assertEqual(summ["end_pause_ms"], 700)
+        project._op_pause(body, {"sentence": 0, "at": "start", "kind": "none"})
+        self.assertNotIn("(SILENCE msec=500)", control_at(body, 0)["tags"])
+        self.assertEqual(project.summarize_body(body)["sentences"][0]["start_pause_ms"], None)
+        with self.assertRaises(Aiv2Error):
+            project._op_pause(body, {"sentence": 0, "at": "start", "kind": "short"})
+        with self.assertRaises(Aiv2Error):
+            project._op_pause(body, {"sentence": 0, "at": "end", "kind": "any", "ms": 79})
+        with self.assertRaises(Aiv2Error):
+            project._op_pause(body, {"sentence": 0, "at": "start", "before_accent": 1,
+                                     "kind": "any", "ms": 500})
+
+    def test_mora_edit_and_validation(self):
+        body = copy.deepcopy(self.base)
+        r = project._op_mora(body, {"sentence": 0, "index": 0,
+                                    "mora": "ギョ", "devoice": "voiced"})
+        item = body["sentences"][0]["timeline"][0]
+        self.assertEqual(item["mora"], "ギョ")
+        self.assertEqual(item["devoice"], "V")
+        self.assertEqual(r["changed"]["mora"], ["キョ", "ギョ"])
+        self.assertEqual(r["changed"]["devoice"], ["auto", "V"])
+        project._op_mora(body, {"sentence": 0, "index": 0, "devoice": "unvoiced"})
+        self.assertEqual(item["devoice"], "D")
+        with self.assertRaises(Aiv2Error):
+            project._op_mora(body, {"sentence": 0, "index": 0, "mora": "abc"})
+        with self.assertRaises(Aiv2Error):
+            project._op_mora(body, {"sentence": 0, "index": 0, "devoice": "none"})
+        with self.assertRaises(Aiv2Error):
+            project._op_mora(body, {"sentence": 0, "index": 11, "mora": "ワ"})
+        with self.assertRaises(Aiv2Error):
+            project._op_mora(body, {"sentence": 0, "index": 0})
+
+    def test_accent_split_moves_bound_and_clamps_up(self):
+        body = copy.deepcopy(self.base)
+        r = project._op_accent_split(body, {"sentence": 0, "accent": 0, "at": 2})
+        accs = body["sentences"][0]["accents"]
+        self.assertEqual(len(accs), 4)
+        self.assertEqual(accs[0], {"begin": 0, "accentUp": 2, "accentDown": 0, "bound": "|0"})
+        self.assertEqual(accs[1], {"begin": 2, "accentUp": 0, "accentDown": 0, "bound": "|0"})
+        self.assertEqual(accs[2]["begin"], 3)
+        self.assertTrue(r["clamped_up"])
+        # a trailing pause moves to the new second half
+        body = copy.deepcopy(self.short)
+        project._op_accent_split(body, {"sentence": 0, "accent": 0, "at": 2})
+        accs = body["sentences"][0]["accents"]
+        self.assertEqual(accs[0]["bound"], "|0")
+        self.assertEqual(accs[1]["bound"], "$1")
+        self.assertEqual(accs[1]["begin"], 2)
+        with self.assertRaises(Aiv2Error):
+            project._op_accent_split(copy.deepcopy(self.base),
+                                     {"sentence": 0, "accent": 0, "at": 0})
+        with self.assertRaises(Aiv2Error):
+            project._op_accent_split(copy.deepcopy(self.base),
+                                     {"sentence": 0, "accent": 0, "at": 3})
+
+    def test_accent_merge_and_refuse_pause(self):
+        body = copy.deepcopy(self.base)
+        r = project._op_accent_merge(body, {"sentence": 0, "accent": 1})
+        accs = body["sentences"][0]["accents"]
+        self.assertEqual(len(accs), 2)
+        self.assertEqual(accs[1]["begin"], 3)
+        self.assertEqual(accs[1]["bound"], "|0")
+        self.assertEqual(r["bound"], "|0")
+        with self.assertRaises(Aiv2Error):
+            project._op_accent_merge(copy.deepcopy(self.short),
+                                     {"sentence": 0, "accent": 0})
+        with self.assertRaises(Aiv2Error):
+            project._op_accent_merge(copy.deepcopy(self.base),
+                                     {"sentence": 0, "accent": 2})
+
+    def test_block_structural_ops(self):
+        doc = self._doc(["a", "b", "c"])
+        res = project.apply_ops(doc, _FakeSession(), [
+            {"op": "block_duplicate", "block": 0, "at": 1},
+            {"op": "block_remove", "block": 3},
+            {"op": "block_move", "block": 0, "to": 2},
+        ])
+        self.assertEqual([b["text"] for b in doc["textblocks"]], ["a", "b", "a"])
+        self.assertEqual(len(res["applied"]), 3)
+        self.assertEqual(res["touched_blocks"], [0])
+        with self.assertRaises(Aiv2Error):
+            project.apply_ops(self._doc(["only"]), _FakeSession(),
+                              [{"op": "block_remove", "block": 0}])
+        with self.assertRaises(Aiv2Error):
+            project.apply_ops(self._doc(["a"]), _FakeSession(),
+                              [{"op": "block_move", "block": 0, "to": 1}])
+
+    def test_block_add_uses_engine_and_language(self):
+        doc = self._doc(["a"])
+        fake_ch = {"name": "dummy", "voice": "dummy", "alias": "dummy",
+                   "defaults": {"volume": 1.0, "speed": 1.0, "pitch": 1.0,
+                                "emph": 1.0, "styles": {}}}
+        built = {"engine": "AITalk", "character": "dummy", "text": "追加",
+                 "language": "kansai",
+                 "imkana": json.dumps({"header": {"contentType": "imkana",
+                                                  "version": [1, 0, 0],
+                                                  "encryption": "plain"},
+                                       "body": {"sentences": []}}),
+                 "tuning": {}, "characterForReconstruction": {}}
+        with mock.patch.object(project, "load_characters", return_value=[fake_ch]), \
+                mock.patch.object(project, "build_block", return_value=built) as mb:
+            res = project.apply_ops(doc, _FakeSession(), [
+                {"op": "block_add", "text": "追加", "voice": "dummy",
+                 "language": "kansai", "at": 0, "speed": 1.1},
+            ])
+        self.assertEqual([b["text"] for b in doc["textblocks"]], ["追加", "a"])
+        self.assertEqual(doc["textblocks"][0]["language"], "kansai")
+        self.assertEqual(res["touched_blocks"], [0])
+        self.assertEqual(mb.call_args.kwargs["language"], "kansai")
+        self.assertEqual(mb.call_args.kwargs["speed"], 1.1)
+        with self.assertRaises(Aiv2Error):
+            project.apply_ops(doc, _FakeSession(),
+                              [{"op": "block_add", "text": "x", "voice": "dummy",
+                                "language": "english"}])
+
+    def test_mixed_edit_and_block_remove_flushes_correct_block(self):
+        doc = self._doc(["a", "b"])
+        res = project.apply_ops(doc, _FakeSession(), [
+            {"op": "ending", "block": 0, "sentence": 0, "type": "question"},
+            {"op": "block_remove", "block": 0},
+            {"op": "ending", "block": 0, "sentence": 0, "type": "assertion"},
+        ])
+        self.assertEqual([b["text"] for b in doc["textblocks"]], ["b"])
+        body = json.loads(doc["textblocks"][0]["imkana"])["body"]
+        self.assertEqual(body["sentences"][0]["eos"], "A")
+        self.assertEqual(res["touched_blocks"], [0])
 
 
 if __name__ == "__main__":

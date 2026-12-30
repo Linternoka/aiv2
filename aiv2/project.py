@@ -27,6 +27,34 @@ CHARACTERS_FILE = Path(os.environ.get(
 STYLE_NAMES = {"J": "喜び", "A": "怒り", "S": "悲しみ", "C": "蕾"}
 PARAM_KEYS = ("volume", "speed", "pitch", "emph")
 PARAM_TAG_NAMES = {"volume": "VOLUME", "speed": "RATE", "pitch": "PITCH", "emph": "EMPH"}
+LANGUAGES = ("standard", "kansai")
+ENDING_CODES = {"normal": "F", "question": "R", "call": "H", "assertion": "A"}
+ENDING_NAMES = {code: name for name, code in ENDING_CODES.items()}
+# Public op values -> the strings stored in imkana timeline items.  A real
+# editor sample (and the engine's enum) uses D=devoice, V=not devoiced, auto.
+DEVOICE_CODES = {"auto": "auto", "voiced": "V", "unvoiced": "D"}
+KANA_RE = re.compile(r"^[\u30a0-\u30ff]+$")
+
+
+def check_language(value, code: str = "E_ARG") -> str:
+    """Validate and return a language name used by build_block/ops."""
+    if not isinstance(value, str) or value not in LANGUAGES:
+        raise Aiv2Error(code, f"unsupported language {value!r}; supported: {', '.join(LANGUAGES)}")
+    return value
+
+
+def block_language(block: dict, body: dict | None = None) -> str:
+    """Language stored on the block, with imkana metadata as a fallback."""
+    lang = block.get("language")
+    if isinstance(lang, str) and lang in LANGUAGES:
+        return lang
+    if isinstance(body, dict):
+        meta = body.get("metadata")
+        if isinstance(meta, dict):
+            dialect = meta.get("dialect")
+            if isinstance(dialect, str) and dialect in LANGUAGES:
+                return dialect
+    return "standard"
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +455,7 @@ def build_block(session, *, text: str, character: dict, volume=None, speed=None,
     """Compile one text block via the engine and return a textblock dict."""
     if not isinstance(text, str) or not text.strip():
         raise Aiv2Error("E_TEXT", "block text must be a non-empty string")
+    language = check_language(language, "E_ARG")
     p = _resolved_params(character, volume, speed, pitch, emph, styles)
     wrapper = session.compile_text(
         text, character["voice"], language,
@@ -437,7 +466,7 @@ def build_block(session, *, text: str, character: dict, volume=None, speed=None,
         wrapper = session.make_wrapper(body, "basic", header=wrapper.get("header"))
     elif encoding != "plain":
         raise Aiv2Error("E_PARAM", "encoding must be plain or basic")
-    return {
+    block = {
         "engine": "AITalk",
         "character": character["name"],
         "text": text,
@@ -446,6 +475,9 @@ def build_block(session, *, text: str, character: dict, volume=None, speed=None,
                    "diffDetail": diff_detail_from_body(body)},
         "characterForReconstruction": _voice_effects_from_character(character),
     }
+    if language != "standard":
+        block["language"] = language
+    return block
 
 
 def make_project(blocks: list[dict], version: str = "3.1") -> dict:
@@ -455,6 +487,33 @@ def make_project(blocks: list[dict], version: str = "3.1") -> dict:
 # ---------------------------------------------------------------------------
 # inspect summary
 # ---------------------------------------------------------------------------
+
+def _silence_ms_at(sent: dict, position: int) -> int | None:
+    """Sum of (SILENCE msec=N) tags at one control position, or None."""
+    total = 0
+    found = False
+    for c in sent.get("controls") or []:
+        if not isinstance(c, dict) or int(c.get("position", -1)) != position:
+            continue
+        for tag in c.get("tags") or []:
+            if isinstance(tag, str) and "SILENCE" in tag:
+                m = re.search(r"msec=(\d+)", tag)
+                if m:
+                    total += int(m.group(1))
+                    found = True
+    return total if found else None
+
+
+def _end_pause_position(timeline: list) -> int | None:
+    """Control position used by the editor's EOS pause (last item before eos)."""
+    if not timeline:
+        return None
+    pos = len(timeline) - 1
+    last = timeline[pos]
+    if isinstance(last, dict) and last.get("type") == "pause" and last.get("pause") == "eos":
+        pos -= 1
+    return pos if pos >= 0 else None
+
 
 def summarize_body(body: dict, text: str = "") -> dict:
     """Compact, indexed view for an agent (does not mutate body)."""
@@ -479,8 +538,15 @@ def summarize_body(body: dict, text: str = "") -> dict:
             x["moras"] = moras
             x["moraText"] = "".join(m for m in moras if m)
             pretty_acc.append(x)
+        eos_raw = sent.get("eos")
+        end_pos = _end_pause_position(timeline)
         out_sentences.append({
             "index": si,
+            "bos": sent.get("bos"),
+            "eos": eos_raw,
+            "ending": ENDING_NAMES.get(eos_raw) if isinstance(eos_raw, str) else None,
+            "start_pause_ms": _silence_ms_at(sent, 0),
+            "end_pause_ms": _silence_ms_at(sent, end_pos) if end_pos is not None else None,
             "timeline": pretty_tl,
             "accents": pretty_acc,
             "controls": copy.deepcopy(sent.get("controls", [])),
@@ -628,8 +694,10 @@ def _op_accent(body: dict, op: dict) -> dict:
 
 def _op_pause(body: dict, op: dict) -> dict:
     si = _pick_i(op.get("sentence", 0), "sentence")
+    if "at" in op:
+        return _op_edge_pause(body, op, si)
     if "before_accent" not in op:
-        raise Aiv2Error("E_OP", "pause op needs before_accent")
+        raise Aiv2Error("E_OP", "pause op needs before_accent or at")
     before = _pick_i(op["before_accent"], "before_accent")
     kind = op.get("kind")
     if not isinstance(kind, str):
@@ -638,6 +706,157 @@ def _op_pause(body: dict, op: dict) -> dict:
     boundary = _set_pause(sent, before, kind.lower(), op.get("ms"))
     return {"type": "pause", "sentence": si, "before_accent": before, "kind": kind.lower(),
             "boundary": boundary, **({"ms": int(op["ms"])} if kind.lower() == "any" else {})}
+
+
+def _op_edge_pause(body: dict, op: dict, si: int) -> dict:
+    """Pause at the very start (BOS) or end (EOS) of a sentence."""
+    at = op.get("at")
+    if not isinstance(at, str) or at.lower() not in ("start", "end"):
+        raise Aiv2Error("E_OP", "pause at must be 'start' or 'end'")
+    at = at.lower()
+    if "before_accent" in op:
+        raise Aiv2Error("E_OP", "pause op needs either before_accent or at, not both")
+    kind = op.get("kind")
+    if not isinstance(kind, str):
+        raise Aiv2Error("E_OP", "pause op needs kind: any or none for sentence edges")
+    kind = kind.lower()
+    if kind not in ("any", "none"):
+        raise Aiv2Error("E_OP", "sentence edge pause supports kind 'any' or 'none' only")
+    sent = _sent(body, si)
+    timeline = sent.get("timeline") or []
+    if not timeline:
+        raise Aiv2Error("E_OP", f"sentence {si} has an empty timeline")
+    if at == "start":
+        position = 0
+    else:
+        position = _end_pause_position(timeline)
+        if position is None:
+            raise Aiv2Error("E_OP", f"sentence {si} has no mora for an end pause")
+    ms = None
+    if kind == "any":
+        raw_ms = op.get("ms")
+        if raw_ms is None:
+            raise Aiv2Error("E_OP", "pause kind 'any' requires ms")
+        if isinstance(raw_ms, bool):
+            raise Aiv2Error("E_OP", "pause ms must be an integer")
+        try:
+            ms = int(raw_ms)
+        except (TypeError, ValueError) as exc:
+            raise Aiv2Error("E_OP", "pause ms must be an integer") from exc
+        if not (80 <= ms <= 120000):
+            raise Aiv2Error("E_OP", "pause ms must be 80..120000 (the editor's dialog range)")
+    _remove_silence_at(sent, position)
+    out = {"type": "pause", "sentence": si, "at": at, "kind": kind, "position": position}
+    if kind == "any":
+        _add_silence_at(sent, position, ms)
+        out["ms"] = ms
+    return out
+
+
+def _op_ending(body: dict, op: dict) -> dict:
+    """Set the sentence-ending tone (the editor's 語尾 mark)."""
+    si = _pick_i(op.get("sentence", 0), "sentence")
+    sent = _sent(body, si)
+    typ = op.get("type")
+    if not isinstance(typ, str) or typ.lower() not in ENDING_CODES:
+        raise Aiv2Error("E_OP", "ending type must be normal, question, call or assertion")
+    typ = typ.lower()
+    old = sent.get("eos")
+    sent["eos"] = ENDING_CODES[typ]
+    return {"type": "ending", "sentence": si, "ending": typ,
+            "eos": [old, sent["eos"]]}
+
+
+def _op_mora(body: dict, op: dict) -> dict:
+    """Edit one mora's reading or devoice state without touching indexes."""
+    si = _pick_i(op.get("sentence", 0), "sentence")
+    sent = _sent(body, si)
+    timeline = sent.get("timeline") or []
+    idx = _pick_i(op.get("index"), "index")
+    if not (0 <= idx < len(timeline)):
+        raise Aiv2Error("E_OP", f"timeline index {idx} out of range (0..{len(timeline) - 1})")
+    item = timeline[idx]
+    if not isinstance(item, dict) or item.get("type") != "mora":
+        raise Aiv2Error("E_OP", f"timeline index {idx} is not a mora")
+    new_mora = None
+    new_devoice = None
+    if "mora" in op:
+        value = op["mora"]
+        if not isinstance(value, str) or not KANA_RE.match(value):
+            raise Aiv2Error("E_OP", "mora must be a non-empty katakana string")
+        new_mora = value
+    if "devoice" in op:
+        value = op["devoice"]
+        if not isinstance(value, str) or value.lower() not in DEVOICE_CODES:
+            raise Aiv2Error("E_OP", "devoice must be auto, voiced or unvoiced")
+        new_devoice = DEVOICE_CODES[value.lower()]
+    if new_mora is None and new_devoice is None:
+        raise Aiv2Error("E_OP", "mora op needs mora or devoice")
+    changed = {}
+    if new_mora is not None:
+        changed["mora"] = [item.get("mora"), new_mora]
+        item["mora"] = new_mora
+    if new_devoice is not None:
+        changed["devoice"] = [item.get("devoice"), new_devoice]
+        item["devoice"] = new_devoice
+    return {"type": "mora", "sentence": si, "index": idx, "changed": changed}
+
+
+def _op_accent_split(body: dict, op: dict) -> dict:
+    """Split one accent phrase before timeline index `at`."""
+    si = _pick_i(op.get("sentence", 0), "sentence")
+    ai = _pick_i(op.get("accent"), "accent")
+    at = _pick_i(op.get("at"), "at")
+    sent = _sent(body, si)
+    timeline = sent.get("timeline") or []
+    accents = sent.get("accents") or []
+    if not (0 <= ai < len(accents)):
+        raise Aiv2Error("E_OP", f"accent index {ai} out of range (0..{len(accents) - 1})")
+    begin = int(accents[ai].get("begin", 0))
+    end = (int(accents[ai + 1].get("begin", len(timeline)))
+           if ai + 1 < len(accents) else len(timeline))
+    if not (begin < at < end):
+        raise Aiv2Error("E_OP", f"split point must be inside accent phrase {ai} ({begin}..{end - 1})")
+    if not (0 <= at < len(timeline)) or timeline[at].get("type") != "mora":
+        raise Aiv2Error("E_OP", f"split point {at} is not a mora")
+    if at > 0 and timeline[at - 1].get("type") == "pause":
+        raise Aiv2Error("E_OP", "cannot split next to an explicit pause token")
+    first_moras = sum(1 for it in timeline[begin:at] if it.get("type") == "mora")
+    if first_moras <= 0:
+        raise Aiv2Error("E_OP", "split would leave the first accent phrase empty")
+    old_up = int(accents[ai].get("accentUp", 0))
+    clamped = old_up > first_moras
+    if clamped:
+        accents[ai]["accentUp"] = first_moras
+    old_bound = accents[ai].get("bound", "|0")
+    new_acc = {"begin": at, "accentUp": 0, "accentDown": 0, "bound": old_bound}
+    accents[ai]["bound"] = "|0"
+    accents.insert(ai + 1, new_acc)
+    return {"type": "accent_split", "sentence": si, "accent": ai, "at": at,
+            "clamped_up": clamped, "new_accent": ai + 1,
+            "accentUp": [old_up, accents[ai].get("accentUp")]}
+
+
+def _op_accent_merge(body: dict, op: dict) -> dict:
+    """Merge accent phrase ai+1 into ai; requires a pause-free boundary."""
+    si = _pick_i(op.get("sentence", 0), "sentence")
+    ai = _pick_i(op.get("accent"), "accent")
+    sent = _sent(body, si)
+    timeline = sent.get("timeline") or []
+    accents = sent.get("accents") or []
+    if not (0 <= ai < len(accents) - 1):
+        raise Aiv2Error("E_OP", f"accent index {ai} cannot be merged; need 0..{len(accents) - 2}")
+    boundary = int(accents[ai + 1].get("begin", 0))
+    if str(accents[ai].get("bound", "|0")) != "|0":
+        raise Aiv2Error("E_OP", "cannot merge across a pause boundary")
+    if boundary > 0 and timeline[boundary - 1].get("type") == "pause":
+        raise Aiv2Error("E_OP", "cannot merge across a pause token")
+    if _silence_ms_at(sent, boundary) is not None:
+        raise Aiv2Error("E_OP", "cannot merge across a SILENCE control tag")
+    accents[ai]["bound"] = accents[ai + 1].get("bound", "|0")
+    removed = accents.pop(ai + 1)
+    return {"type": "accent_merge", "sentence": si, "accent": ai,
+            "merged_accent": removed, "bound": accents[ai].get("bound")}
 
 
 def _op_param(block: dict, body: dict, op: dict, character: dict | None = None) -> dict:
@@ -828,13 +1047,14 @@ def _op_phrase_param(block: dict, body: dict, op: dict, character: dict | None =
 
 
 def _recompile_block(session, *, text: str, character: dict,
-                     params: dict, encoding: str = "plain") -> dict:
+                     params: dict, language: str = "standard",
+                     encoding: str = "plain") -> dict:
     """Compile a fresh textblock from text/character/params (used by text & voice ops)."""
     built = build_block(
         session, text=text, character=character,
         volume=params.get("volume"), speed=params.get("speed"),
         pitch=params.get("pitch"), emph=params.get("emph"),
-        styles=params.get("styles"), language="standard", encoding=encoding,
+        styles=params.get("styles"), language=language, encoding=encoding,
     )
     return built
 
@@ -854,7 +1074,8 @@ def _existing_block_params(block: dict) -> dict:
     }
 
 
-_BLOCK_FIELDS = {"engine", "character", "text", "imkana", "tuning", "characterForReconstruction"}
+_BLOCK_FIELDS = {"engine", "character", "text", "imkana", "tuning",
+                 "characterForReconstruction", "language"}
 
 
 def _replace_block_content(block: dict, built: dict, *, keep_text_meta: bool = False) -> None:
@@ -888,7 +1109,7 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
     working = copy.deepcopy(doc)
     cache: dict[int, dict] = {}
     chars: list[dict] | None = None
-    touched: set[int] = set()
+    touched_ids: set[int] = set()
     log = []
 
     def get_chars() -> list[dict]:
@@ -905,29 +1126,111 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
                 chars = []
         return chars
 
-    for oi, op in enumerate(ops):
-        if not isinstance(op, dict):
-            raise Aiv2Error("E_OP", f"op #{oi} is not an object")
-        name = str(op.get("op", "")).lower()
-        alias = {"set_accent": "accent", "set_pause": "pause", "set_param": "param",
-                 "accent_param": "phrase_param", "set_phrase_param": "phrase_param"}
-        name = alias.get(name, name)
-        if name not in ("accent", "pause", "param", "phrase_param", "text", "voice"):
-            raise Aiv2Error("E_OP", f"op #{oi}: unknown op {op.get('op')!r}")
-        bi = _pick_i(op.get("block", 0), "block")
-        blocks = working.get("textblocks") or []
-        if not (0 <= bi < len(blocks)):
-            raise Aiv2Error("E_OP", f"op #{oi}: block index {bi} out of range")
-        block = blocks[bi]
+    def flush_cache() -> None:
+        """Write pending decodes back to their blocks and drop index-keyed state."""
+        for entry in list(cache.values()):
+            enc = entry["orig_enc"] if encoding == "keep" else encoding
+            header = entry["wrapper"].get("header") or {
+                "contentType": "imkana", "version": [1, 0, 0]}
+            wrapper = session.make_wrapper(entry["body"], enc, header)
+            store_imkana(entry["block"], wrapper)
+        cache.clear()
+
+    def get_entry(bi: int, block: dict) -> dict:
         if bi not in cache:
             wrapper = project_imkana_wrapper(block)
             if wrapper is None:
                 raise Aiv2Error("E_IMKANA", f"block {bi} has no imkana; open it in the Editor once first")
             body = session.decode_imkana(wrapper)
-            cache[bi] = {"wrapper": wrapper, "body": body,
+            cache[bi] = {"block": block, "wrapper": wrapper, "body": body,
                          "orig_enc": wrapper.get("header", {}).get("encryption", "plain")}
-        entry = cache[bi]
+        return cache[bi]
+
+    aliases = {
+        "set_accent": "accent", "set_pause": "pause", "set_param": "param",
+        "accent_param": "phrase_param", "set_phrase_param": "phrase_param",
+        "eos": "ending", "sentence_end": "ending", "set_ending": "ending",
+        "reading": "mora", "set_mora": "mora",
+        "split_accent": "accent_split", "merge_accent": "accent_merge",
+        "add_block": "block_add", "remove_block": "block_remove",
+        "duplicate_block": "block_duplicate", "move_block": "block_move",
+    }
+    block_ops = ("block_add", "block_remove", "block_duplicate", "block_move")
+    edit_ops = ("accent", "pause", "ending", "mora", "accent_split", "accent_merge",
+                "param", "phrase_param", "text", "voice")
+
+    for oi, op in enumerate(ops):
+        if not isinstance(op, dict):
+            raise Aiv2Error("E_OP", f"op #{oi} is not an object")
+        name = str(op.get("op", "")).lower()
+        name = aliases.get(name, name)
+        if name not in block_ops and name not in edit_ops:
+            raise Aiv2Error("E_OP", f"op #{oi}: unknown op {op.get('op')!r}")
+        if name in block_ops:
+            flush_cache()
+            blocks = working.get("textblocks") or []
+            if name == "block_add":
+                text = op.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    raise Aiv2Error("E_OP", f"op #{oi}: block_add needs non-empty 'text'")
+                if "voice" not in op:
+                    raise Aiv2Error("E_OP", f"op #{oi}: block_add needs 'voice'")
+                ch = resolve_voice(str(op["voice"]), get_chars())
+                language = check_language(op.get("language", "standard"), "E_OP")
+                at = _pick_i(op.get("at", len(blocks)), "at")
+                if not (0 <= at <= len(blocks)):
+                    raise Aiv2Error("E_OP", f"op #{oi}: at index {at} out of range (0..{len(blocks)})")
+                params = {}
+                for k in PARAM_KEYS:
+                    if k in op:
+                        params[k] = _as_float(op[k], k)
+                if "styles" in op:
+                    params["styles"] = _checked_styles(op["styles"], {}, ch)
+                enc = encoding if encoding in ("plain", "basic") else "plain"
+                built = build_block(session, text=text, character=ch, language=language,
+                                    encoding=enc, **params)
+                blocks.insert(at, built)
+                touched_ids.add(id(built))
+                log.append({"op": name, "type": "block_add", "block": at, "at": at,
+                            "voice": ch["name"], "text": text, "language": language,
+                            "recompiled": True})
+                continue
+            bi = _pick_i(op.get("block", 0), "block")
+            if not (0 <= bi < len(blocks)):
+                raise Aiv2Error("E_OP", f"op #{oi}: block index {bi} out of range")
+            if name == "block_remove":
+                if len(blocks) <= 1:
+                    raise Aiv2Error("E_OP", f"op #{oi}: cannot remove the last text block")
+                removed = blocks.pop(bi)
+                log.append({"op": name, "type": "block_remove", "block": bi,
+                            "removed_character": removed.get("character")})
+                continue
+            if name == "block_duplicate":
+                at = _pick_i(op.get("at", bi + 1), "at")
+                if not (0 <= at <= len(blocks)):
+                    raise Aiv2Error("E_OP", f"op #{oi}: at index {at} out of range (0..{len(blocks)})")
+                dup = copy.deepcopy(blocks[bi])
+                blocks.insert(at, dup)
+                touched_ids.add(id(dup))
+                log.append({"op": name, "type": "block_duplicate", "block": bi, "at": at})
+                continue
+            if name == "block_move":
+                to = _pick_i(op.get("to"), "to")
+                if not (0 <= to < len(blocks)):
+                    raise Aiv2Error("E_OP", f"op #{oi}: to index {to} out of range (0..{len(blocks) - 1})")
+                moved = blocks.pop(bi)
+                blocks.insert(to, moved)
+                log.append({"op": name, "type": "block_move", "block": bi, "to": to})
+                continue
+        bi = _pick_i(op.get("block", 0), "block")
+        blocks = working.get("textblocks") or []
+        if not (0 <= bi < len(blocks)):
+            raise Aiv2Error("E_OP", f"op #{oi}: block index {bi} out of range")
+        block = blocks[bi]
+        entry = get_entry(bi, block)
         if name in ("text", "voice"):
+            language = check_language(
+                op.get("language", block_language(block, entry["body"])), "E_OP")
             if name == "text":
                 new_text = op.get("text")
                 if not isinstance(new_text, str) or not new_text.strip():
@@ -953,39 +1256,46 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
             # A text/voice op resets all tuning edits in this block by recompiling it.
             old_enc = entry["orig_enc"]
             built = _recompile_block(session, text=new_text, character=new_ch,
-                                     params=params, encoding="plain")
+                                     params=params, language=language, encoding="plain")
             _replace_block_content(block, built, keep_text_meta=(name == "text"))
             new_wrapper = project_imkana_wrapper(block)
-            cache[bi] = {"wrapper": new_wrapper, "body": new_wrapper["body"], "orig_enc": old_enc}
+            cache[bi] = {"block": block, "wrapper": new_wrapper,
+                         "body": new_wrapper["body"], "orig_enc": old_enc}
             log.append({"type": name, "block": bi, "text": new_text,
-                        "voice": new_ch["name"], "recompiled": True})
-            touched.add(bi)
+                        "voice": new_ch["name"], "language": language,
+                        "recompiled": True})
+            touched_ids.add(id(block))
             continue
         if name == "accent":
             r = _op_accent(entry["body"], op)
         elif name == "pause":
             r = _op_pause(entry["body"], op)
+        elif name == "ending":
+            r = _op_ending(entry["body"], op)
+        elif name == "mora":
+            r = _op_mora(entry["body"], op)
+        elif name == "accent_split":
+            r = _op_accent_split(entry["body"], op)
+        elif name == "accent_merge":
+            r = _op_accent_merge(entry["body"], op)
         elif name == "param":
             character = character_for_block(block, get_chars())
             r = _op_param(block, entry["body"], op, character)
         else:
             character = character_for_block(block, get_chars())
+            if name != "phrase_param":
+                raise Aiv2Error("E_OP", f"op #{oi}: unknown op {op.get('op')!r}")
             r = _op_phrase_param(block, entry["body"], op, character)
         r["op"] = name
         r["block"] = bi
         log.append(r)
-        touched.add(bi)
-    for bi in sorted(touched):
-        entry = cache[bi]
-        block = working["textblocks"][bi]
-        enc = entry["orig_enc"] if encoding == "keep" else encoding
-        # Use the original header attributes (version etc.) where possible.
-        header = entry["wrapper"].get("header") or {"contentType": "imkana", "version": [1, 0, 0]}
-        wrapper = session.make_wrapper(entry["body"], enc, header)
-        store_imkana(block, wrapper)
+        touched_ids.add(id(block))
+    flush_cache()
     doc.clear()
     doc.update(working)
-    return {"applied": log, "touched_blocks": sorted(touched)}
+    final_blocks = working.get("textblocks") or []
+    touched_blocks = [i for i, b in enumerate(final_blocks) if id(b) in touched_ids]
+    return {"applied": log, "touched_blocks": touched_blocks}
 
 
 def slider_params(block: dict, character: dict) -> dict:

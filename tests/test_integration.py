@@ -117,6 +117,144 @@ class IntegrationTests(unittest.TestCase):
         self.assertAlmostEqual(tb2["tuning"]["slider"]["speed"], 1.0)
         self.assertTrue(res2["applied"][0]["recompiled"])
 
+    def test_kansai_compile_and_synth(self):
+        w = self.session.compile_text("おはようございます。", "KotonohaAkane_ns_48",
+                                      language="kansai", volume=1.0, rate=1.0, pitch=1.0,
+                                      emphasis=1.0, styles={"J": 0.0, "A": 0.0,
+                                                            "S": 0.0, "C": 0.0})
+        self.assertIn("sentences", w["body"])
+        r = self.session.synthesize_imkana(w, "KotonohaAkane_ns_48", language="kansai",
+                                           volume=1.0, rate=1.0, pitch=1.0, emphasis=1.0,
+                                           styles={"J": 0.0, "A": 0.0, "S": 0.0, "C": 0.0})
+        self.assertGreater(r["duration"], 0.5)
+
+    def test_ending_and_edge_pause_ops_are_synthesizable(self):
+        base_body = json.loads((HERE / "fixtures" / "decoded_02.json").read_text(encoding="utf-8"))
+        base_dur = self._synth_body(copy.deepcopy(base_body))["duration"]
+        body = copy.deepcopy(base_body)
+        project._op_ending(body, {"sentence": 0, "type": "question"})
+        self.assertGreater(self._synth_body(body)["duration"], 0.5)
+        body = copy.deepcopy(base_body)
+        project._op_pause(body, {"sentence": 0, "at": "start", "kind": "any", "ms": 500})
+        self.assertGreater(self._synth_body(body)["duration"], base_dur + 0.35)
+        body = copy.deepcopy(base_body)
+        project._op_pause(body, {"sentence": 0, "at": "end", "kind": "any", "ms": 500})
+        self.assertGreater(self._synth_body(body)["duration"], base_dur + 0.35)
+
+    def test_mora_and_accent_split_merge_ops_are_synthesizable(self):
+        base_body = json.loads((HERE / "fixtures" / "decoded_02.json").read_text(encoding="utf-8"))
+        for op, args in (("mora", {"sentence": 0, "index": 0, "mora": "ギョ"}),
+                         ("accent_split", {"sentence": 0, "accent": 0, "at": 2}),
+                         ("accent_merge", {"sentence": 0, "accent": 1})):
+            body = copy.deepcopy(base_body)
+            getattr(project, "_op_" + op)(body, args)
+            self.assertGreater(self._synth_body(body)["duration"], 0.5)
+
+    def test_devoice_values_reach_the_engine(self):
+        import hashlib
+        base_body = json.loads((HERE / "fixtures" / "decoded_02.json").read_text(encoding="utf-8"))
+        base = self._synth_body(copy.deepcopy(base_body))
+        voiced_body = copy.deepcopy(base_body)
+        project._op_mora(voiced_body, {"sentence": 0, "index": 7, "devoice": "voiced"})
+        unvoiced_body = copy.deepcopy(base_body)
+        project._op_mora(unvoiced_body, {"sentence": 0, "index": 7, "devoice": "unvoiced"})
+        voiced = self._synth_body(voiced_body)
+        unvoiced = self._synth_body(unvoiced_body)
+        self.assertEqual(hashlib.sha256(voiced["pcm"]).hexdigest(),
+                         hashlib.sha256(base["pcm"]).hexdigest())
+        self.assertNotEqual(hashlib.sha256(unvoiced["pcm"]).hexdigest(),
+                            hashlib.sha256(base["pcm"]).hexdigest())
+
+    def test_word_dict_changes_compiled_reading(self):
+        with tempfile.TemporaryDirectory(prefix="aiv2-e2e-dict-") as td:
+            wdic = Path(td) / "user.wdic"
+            wdic.write_text("#\n名詞-一般;東京;2;コッチ;1-3:*\n", encoding="utf-8")
+            proj = Path(td) / "dict.aieprojx"
+            r = subprocess.run(
+                [sys.executable, "-X", "utf8", "-m", "aiv2", "new", "--text", "東京",
+                 "--voice", "akane", "--language", "standard", "--dict", str(wdic),
+                 "--encoding", "plain", "--out", str(proj), "--compact"],
+                cwd=str(HERE.parent), capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            doc = project.load_project(proj)
+            wrapper = project.project_imkana_wrapper(doc["textblocks"][0])
+            moras = "".join(it.get("mora", "")
+                            for sent in wrapper["body"]["sentences"]
+                            for it in sent.get("timeline", [])
+                            if it.get("type") == "mora")
+            self.assertIn("コッチ", moras)
+
+    def test_word_dict_default_env_is_auto_loaded(self):
+        with tempfile.TemporaryDirectory(prefix="aiv2-e2e-dict-env-") as td:
+            wdic = Path(td) / "auto.wdic"
+            wdic.write_text("#\n名詞-一般;東京;2;コッチ;1-3:*\n", encoding="utf-8")
+            proj = Path(td) / "auto.aieprojx"
+            env = dict(os.environ)
+            env["AIV2_WDIC_FILE"] = str(wdic)
+            r = subprocess.run(
+                [sys.executable, "-X", "utf8", "-m", "aiv2", "new", "--text", "東京",
+                 "--voice", "akane", "--encoding", "plain", "--out", str(proj), "--compact"],
+                cwd=str(HERE.parent), capture_output=True, text=True, encoding="utf-8", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            doc = project.load_project(proj)
+            wrapper = project.project_imkana_wrapper(doc["textblocks"][0])
+            moras = "".join(it.get("mora", "")
+                            for sent in wrapper["body"]["sentences"]
+                            for it in sent.get("timeline", [])
+                            if it.get("type") == "mora")
+            self.assertIn("コッチ", moras)
+
+    def test_export_sentence_srt(self):
+        with tempfile.TemporaryDirectory(prefix="aiv2-e2e-srt-") as td:
+            proj = Path(td) / "two.aieprojx"
+            r = subprocess.run(
+                [sys.executable, "-X", "utf8", "-m", "aiv2", "new",
+                 "--text", "こんにちは。さようなら。", "--voice", "akane",
+                 "--no-dict", "--out", str(proj), "--compact"],
+                cwd=str(HERE.parent), capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = Path(td) / "out"
+            r = subprocess.run(
+                [sys.executable, "-X", "utf8", "-m", "aiv2", "export", str(proj),
+                 "--out-dir", str(out), "--layout", "merged", "--format", "wav",
+                 "--srt", "--srt-level", "sentence", "--compact"],
+                cwd=str(HERE.parent), capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rep = json.loads(r.stdout)
+            self.assertEqual(len(rep["sentence_timings"]), 2)
+            self.assertEqual([t["text"] for t in rep["sentence_timings"]],
+                             ["こんにちは。", "さようなら。"])
+            srt = (out / "merged.srt").read_text(encoding="utf-8")
+            self.assertIn("こんにちは。", srt)
+            self.assertIn("さようなら。", srt)
+            self.assertAlmostEqual(rep["sentence_timings"][-1]["end_seconds"],
+                                   rep["merged"]["duration_seconds"], places=2)
+
+    def test_export_sentence_srt_with_trim_and_lead(self):
+        with tempfile.TemporaryDirectory(prefix="aiv2-e2e-srt-trim-") as td:
+            proj = Path(td) / "two.aieprojx"
+            r = subprocess.run(
+                [sys.executable, "-X", "utf8", "-m", "aiv2", "new",
+                 "--text", "こんにちは。さようなら。", "--voice", "akane",
+                 "--no-dict", "--out", str(proj), "--compact"],
+                cwd=str(HERE.parent), capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = Path(td) / "out"
+            r = subprocess.run(
+                [sys.executable, "-X", "utf8", "-m", "aiv2", "export", str(proj),
+                 "--out-dir", str(out), "--layout", "merged", "--format", "wav",
+                 "--srt", "--srt-level", "sentence", "--trim-silence",
+                 "--lead-ms", "20", "--compact"],
+                cwd=str(HERE.parent), capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            rep = json.loads(r.stdout)
+            times = rep["sentence_timings"]
+            self.assertEqual(len(times), 2)
+            self.assertGreaterEqual(times[0]["start_seconds"], 0.01)
+            self.assertGreaterEqual(times[0]["end_seconds"], times[0]["start_seconds"])
+            self.assertGreaterEqual(times[1]["start_seconds"], times[0]["end_seconds"])
+            self.assertLessEqual(times[-1]["end_seconds"], rep["merged"]["duration_seconds"] + 0.001)
+
     def test_export_cli_smoke_wav(self):
         with tempfile.TemporaryDirectory(prefix="aiv2-e2e-export-") as td:
             out = Path(td) / "out"

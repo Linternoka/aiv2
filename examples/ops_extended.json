@@ -1,0 +1,7 @@
+[
+  {"op": "ending", "block": 0, "sentence": 0, "type": "question"},
+  {"op": "pause", "block": 0, "sentence": 0, "at": "start", "kind": "any", "ms": 300},
+  {"op": "pause", "block": 0, "sentence": 0, "at": "end", "kind": "any", "ms": 400},
+  {"op": "mora", "block": 0, "sentence": 0, "index": 2, "devoice": "unvoiced"},
+  {"op": "block_duplicate", "block": 0, "at": 1}
+]

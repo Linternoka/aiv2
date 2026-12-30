@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from . import Aiv2Error, __version__
-from . import audio, engine, project
+from . import audio, dictionary, engine, project
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +195,40 @@ def _srt_cue_text(text: str) -> str:
     return "\n".join(lines) if lines else " "
 
 
+_SENT_TERMS = "。！？!?"
+_SENT_CLOSERS = "」』）)】》〉”’〕]"
+
+
+def _split_text_sentences(text: str) -> list[str]:
+    """Split the source text at sentence terminators, mirroring the engine's
+    punctuation-based segmentation.  Closing quotes after a terminator stay
+    with that sentence; terminators followed by ordinary text split there.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        buf.append(ch)
+        i += 1
+        if ch in _SENT_TERMS:
+            while i < n and (text[i] in _SENT_TERMS or text[i] in _SENT_CLOSERS):
+                buf.append(text[i])
+                i += 1
+            while i < n and text[i] in " \t\u3000\n":
+                i += 1
+            seg = "".join(buf).strip()
+            if seg:
+                out.append(seg)
+            buf = []
+    tail = "".join(buf).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
 def _ensure_parent(path: Path) -> None:
     if path.parent:
         try:
@@ -210,6 +244,41 @@ def _check_windows_path_components(path: Path, what: str) -> None:
             continue
         if part.endswith(".") or part.endswith(" "):
             raise Aiv2Error("E_ARG", f"{what} path component must not end with a dot or space: {part!r}")
+
+
+def _dict_file(args) -> Path:
+    raw = getattr(args, "file", None)
+    if raw:
+        return Path(raw)
+    return dictionary.default_wdic_path()
+
+
+def _compile_word_dict(args) -> Path | None:
+    """Resolve the word dictionary to load for a compiling command."""
+    if getattr(args, "no_dict", False):
+        return None
+    raw = getattr(args, "dict", None)
+    if raw:
+        p = Path(raw)
+        if not p.is_file():
+            raise Aiv2Error("E_DICT", f"word dictionary not found: {p}")
+        dic = dictionary.WordDic.load(p)
+        if not dic.entries():
+            return None
+        return p
+    p = dictionary.default_wdic_path()
+    if p.is_file():
+        dic = dictionary.WordDic.load(p)
+        if dic.entries():
+            return p
+    return None
+
+
+def _language_override(args, block: dict, body: dict) -> str:
+    raw = getattr(args, "language", None)
+    if raw:
+        return project.check_language(raw, "E_ARG")
+    return project.block_language(block, body)
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +334,50 @@ def cmd_voices(args) -> dict:
          "defaults": c["defaults"]} for c in chars]}
 
 
+def _entry_dict(entry: dictionary.WordEntry) -> dict:
+    return {"pos": entry.pos, "surface": entry.surface, "priority": entry.priority,
+            "reading": entry.reading, "accent": entry.accent}
+
+
+def cmd_dict_list(args) -> dict:
+    path = _dict_file(args)
+    dic = dictionary.WordDic.load(path)
+    entries = dic.entries()
+    return {"ok": True, "file": _abs(path), "count": len(entries),
+            "entries": [{**_entry_dict(e), "line": e.line_no} for e in entries]}
+
+
+def cmd_dict_check(args) -> dict:
+    path = _dict_file(args)
+    dic = dictionary.WordDic.load(path)
+    entries = dic.entries()
+    return {"ok": True, "file": _abs(path), "valid": True, "count": len(entries)}
+
+
+def cmd_dict_add(args) -> dict:
+    path = _dict_file(args)
+    entry = dictionary.make_entry(
+        pos=args.pos, surface=args.surface, priority=args.priority,
+        reading=args.reading, accent=args.accent)
+    dic = dictionary.WordDic.load(path, create=True)
+    result = dic.add(entry, replace=args.replace)
+    backup = dic.save()
+    return {"ok": True, "file": _abs(path), "action": result["action"],
+            "line": result["line"], "entry": _entry_dict(result["entry"]),
+            "count": len(dic.entries()),
+            "backup": _abs(backup) if backup else None}
+
+
+def cmd_dict_remove(args) -> dict:
+    path = _dict_file(args)
+    dic = dictionary.WordDic.load(path)
+    removed = dic.remove(args.surface, args.pos)
+    backup = dic.save()
+    return {"ok": True, "file": _abs(path), "removed": [_entry_dict(e) for e in removed],
+            "count": len(dic.entries()),
+            "backup": _abs(backup) if backup else None}
+
+
 def cmd_inspect(args) -> dict:
     doc = project.load_project(args.project)
     chars = project.load_characters()
@@ -282,6 +395,7 @@ def cmd_inspect(args) -> dict:
                 "index": i,
                 "character": block.get("character"),
                 "voice": ch["voice"],
+                "language": project.block_language(block, body),
                 "text": block.get("text", ""),
                 "encoding": (wrapper.get("header") or {}).get("encryption"),
                 "parameters": {"volume": p["volume"], "speed": p["rate"], "pitch": p["pitch"],
@@ -309,7 +423,10 @@ def cmd_new(args) -> dict:
         if not isinstance(styles, dict):
             raise Aiv2Error("E_ARG", "--styles must be a JSON object")
     out = _require_out_file(args.out, args.force)
+    word_dict = _compile_word_dict(args)
     with engine.EngineSession() as sess:
+        if word_dict:
+            sess.set_word_dict(word_dict)
         block = project.build_block(sess, text=text, character=ch, volume=args.volume,
                                     speed=args.speed, pitch=args.pitch, emph=args.emph,
                                     styles=styles, language=args.language, encoding=args.encoding)
@@ -318,6 +435,7 @@ def cmd_new(args) -> dict:
         body = json.loads(block["imkana"])["body"] if args.encoding == "plain" else sess.decode_imkana(block["imkana"])
     return {"ok": True, "project": _abs(out), "block_count": 1, "voice": ch["name"],
             "text": text, "encoding": args.encoding,
+            "language": project.block_language(block, body),
             "sentence_count": len(body.get("sentences", []))}
 
 
@@ -327,7 +445,10 @@ def cmd_edit(args) -> dict:
         raise Aiv2Error("E_ARG", "ops must be a JSON list")
     doc = project.load_project(args.project)
     out = _require_out_file(args.out, args.force, source=args.project)
+    word_dict = _compile_word_dict(args)
     with engine.EngineSession() as sess:
+        if word_dict:
+            sess.set_word_dict(word_dict)
         result = project.apply_ops(doc, sess, ops, encoding=args.encoding)
     project.save_project(doc, out)
     return {"ok": True, "project": _abs(out), "input": _abs(args.project),
@@ -358,7 +479,7 @@ def cmd_render(args) -> dict:
     with engine.EngineSession() as sess:
         for bi, target in zip(wanted, targets):
             block = blocks[bi]
-            r, ch = _synthesize_one(sess, block, chars)
+            r, ch, _body = _synthesize_one(sess, block, chars, getattr(args, "language", None))
             audio.write_wav(target, r["pcm"], r["sample_rate"])
             out_files.append({"block": bi, "path": _abs(target), "bytes": r["bytes"],
                               "duration_seconds": round(r["duration"], 4),
@@ -369,17 +490,18 @@ def cmd_render(args) -> dict:
             "files": out_files, "total_duration_seconds": round(total, 4)}
 
 
-def _synthesize_one(sess, block: dict, chars: list[dict]):
+def _synthesize_one(sess, block: dict, chars: list[dict], language: str | None = None):
     wrapper = project.project_imkana_wrapper(block)
     if wrapper is None:
         raise Aiv2Error("E_IMKANA", "block has no imkana")
     body = sess.decode_imkana(wrapper)
     ch = project.character_for_block(block, chars)
     p = project.slider_params(block, ch)
-    r = sess.synthesize_imkana(sess.make_wrapper(body, "plain"), ch["voice"], language="standard",
+    lang = project.check_language(language, "E_ARG") if language else project.block_language(block, body)
+    r = sess.synthesize_imkana(sess.make_wrapper(body, "plain"), ch["voice"], language=lang,
                                volume=p["volume"], rate=p["rate"], pitch=p["pitch"],
                                emphasis=p["emphasis"], styles=p["styles"])
-    return r, ch
+    return r, ch, body
 
 
 def cmd_export(args) -> dict:
@@ -394,6 +516,8 @@ def cmd_export(args) -> dict:
         raise Aiv2Error("E_ARG", "--sample-rate must be 8000..192000")
     if args.layout == "files" and args.srt:
         raise Aiv2Error("E_ARG", "--srt needs a merged output (--layout merged or both)")
+    if args.srt_level == "sentence" and not args.srt:
+        raise Aiv2Error("E_ARG", "--srt-level sentence requires --srt")
     for name in ("trim_head_ms", "trim_tail_ms", "trim_fade_ms", "lead_ms", "tail_ms", "gap_ms"):
         if not math.isfinite(float(getattr(args, name))) or getattr(args, name) < 0:
             raise Aiv2Error("E_ARG", f"--{name.replace('_', '-')} must be a non-negative number")
@@ -472,38 +596,97 @@ def cmd_export(args) -> dict:
     processed = []
     with engine.EngineSession() as sess:
         for bi in wanted:
-            r, ch = _synthesize_one(sess, blocks[bi], chars)
+            r, ch, body = _synthesize_one(sess, blocks[bi], chars, args.language)
             sr = int(r["sample_rate"])
             if processed and sr != processed[0]["sr"]:
                 raise Aiv2Error("E_AUDIO", "selected blocks have different native sample rates")
             pcm = r["pcm"]
+            raw_pcm = pcm
             raw_dur = r["duration"]
+            raw_frames = len(raw_pcm) // 2
+            trim_start = 0
+            trim_end = raw_frames
+            lead_frames = 0
             trimmed = False
             if args.trim_silence:
                 try:
-                    pcm = audio.trim_silence(pcm, sr, threshold=args.trim_threshold,
-                                             head_ms=args.trim_head_ms, tail_ms=args.trim_tail_ms,
-                                             fade_ms=args.trim_fade_ms)
+                    pcm, trim_start, trim_end = audio.trim_silence_info(
+                        pcm, sr, threshold=args.trim_threshold,
+                        head_ms=args.trim_head_ms, tail_ms=args.trim_tail_ms,
+                        fade_ms=args.trim_fade_ms)
                 except ValueError as exc:
                     raise Aiv2Error("E_SILENCE", f"block {bi}: {exc} (threshold={args.trim_threshold})") from exc
                 trimmed = True
             if args.lead_ms:
+                lead_frames = int(round(args.lead_ms * sr / 1000.0))
                 pcm = audio.silence_pcm(args.lead_ms, sr) + pcm
             if args.tail_ms:
                 pcm = pcm + audio.silence_pcm(args.tail_ms, sr)
             clipped = 0
             if args.gain_db:
                 pcm, clipped = audio.apply_gain(pcm, args.gain_db)
+            sentence_data = None
+            if args.srt and args.srt_level == "sentence":
+                lang = (project.check_language(args.language, "E_ARG") if args.language
+                        else project.block_language(blocks[bi], body))
+                sentences = body.get("sentences") or []
+                nonempty = [
+                    idx for idx, sent in enumerate(sentences)
+                    if any(it.get("type") == "mora" for it in (sent.get("timeline") or []))
+                ]
+                texts = _split_text_sentences(blocks[bi].get("text", ""))
+                if len(texts) != len(nonempty):
+                    raise Aiv2Error(
+                        "E_SRT",
+                        f"block {bi}: text has {len(texts)} sentence(s) but imkana has "
+                        f"{len(nonempty)} non-empty sentence(s); use --srt-level block or split the block")
+                mora_texts = [
+                    "".join(it.get("mora", "") for it in (sentences[idx].get("timeline") or [])
+                            if it.get("type") == "mora")
+                    for idx in nonempty
+                ]
+                if len(nonempty) <= 1:
+                    durations = [float(raw_dur)]
+                else:
+                    eparams = project.slider_params(blocks[bi], ch)
+                    base = {k: v for k, v in body.items() if k != "sentences"}
+                    durations = []
+                    for idx in nonempty:
+                        one = dict(base)
+                        one["sentences"] = [sentences[idx]]
+                        rr = sess.synthesize_imkana(
+                            sess.make_wrapper(one, "plain"), ch["voice"], language=lang,
+                            volume=eparams["volume"], rate=eparams["rate"],
+                            pitch=eparams["pitch"], emphasis=eparams["emphasis"],
+                            styles=eparams["styles"])
+                        durations.append(float(rr["duration"]))
+                total = sum(durations)
+                scale = (raw_dur / total) if total > 0 else 1.0
+                residual = total - raw_dur
+                warning = None
+                if abs(residual) > max(0.1, raw_dur * 0.03):
+                    warning = (
+                        f"block {bi}: sentence synthesis total differs from full synthesis by "
+                        f"{residual:.3f}s; sentence timings were scaled to fit")
+                sentence_data = {
+                    "indices": nonempty, "texts": texts, "mora_texts": mora_texts,
+                    "durations": durations, "scale": scale, "warning": warning,
+                }
             processed.append({
                 "block": bi, "character": ch["name"], "pcm": pcm, "sr": sr,
                 "raw_duration": raw_dur, "duration": audio.pcm_seconds(pcm, sr),
                 "trimmed": trimmed, "clipped_samples": clipped,
+                "trim_start": trim_start, "trim_end": trim_end,
+                "lead_frames": lead_frames, "sentence_data": sentence_data,
             })
 
     warnings = []
     for it in processed:
         if it["clipped_samples"]:
             warnings.append(f"block {it['block']}: gain clipped {it['clipped_samples']} samples (lower --gain-db)")
+        sd = it.get("sentence_data")
+        if sd and sd.get("warning"):
+            warnings.append(sd["warning"])
     src_sr = processed[0]["sr"]
     out_rate = args.sample_rate or src_sr
     files = []
@@ -551,6 +734,38 @@ def cmd_export(args) -> dict:
         warnings.append("ffprobe unavailable or failed: encoded durations are PCM estimates "
                         "(container padding/delay may differ)")
 
+    sentence_timings = None
+    if args.srt and args.srt_level == "sentence" and timings is not None:
+        sentence_timings = []
+        for pi, it in enumerate(processed):
+            sd = it.get("sentence_data")
+            if not sd:
+                continue
+            block_start = timings[pi]["start_seconds"]
+            sr = it["sr"]
+            scale = sd["scale"]
+            trim_start = it["trim_start"]
+            trim_end = it["trim_end"]
+            lead = it["lead_frames"]
+            content_len = trim_end - trim_start
+            cursor = 0.0
+            for k, dur in enumerate(sd["durations"]):
+                raw_start = cursor
+                raw_end = cursor + dur
+                cursor = raw_end
+                s_content = raw_start * scale * sr - trim_start
+                e_content = raw_end * scale * sr - trim_start
+                s_content = max(0.0, min(s_content, content_len))
+                e_content = max(s_content, min(e_content, content_len))
+                s_frame = s_content + lead
+                e_frame = e_content + lead
+                sentence_timings.append({
+                    "block": it["block"], "sentence": sd["indices"][k],
+                    "start_seconds": round(block_start + s_frame / sr, 4),
+                    "end_seconds": round(block_start + e_frame / sr, 4),
+                    "text": sd["texts"][k], "mora_text": sd["mora_texts"][k],
+                })
+
     text_files = []
     if args.write_text and per_targets:
         for it, target in zip(processed, per_targets):
@@ -566,9 +781,14 @@ def cmd_export(args) -> dict:
     srt_path = None
     if srt_target is not None and timings is not None:
         cues = []
-        for i, t in enumerate(timings):
-            text = _srt_cue_text(blocks[t["block"]].get("text", ""))
-            cues.append(f"{i + 1}\n{_srt_time(t['start_seconds'])} --> {_srt_time(t['end_seconds'])}\n{text}\n")
+        if args.srt_level == "sentence" and sentence_timings is not None:
+            for i, t in enumerate(sentence_timings):
+                text = _srt_cue_text(t["text"])
+                cues.append(f"{i + 1}\n{_srt_time(t['start_seconds'])} --> {_srt_time(t['end_seconds'])}\n{text}\n")
+        else:
+            for i, t in enumerate(timings):
+                text = _srt_cue_text(blocks[t["block"]].get("text", ""))
+                cues.append(f"{i + 1}\n{_srt_time(t['start_seconds'])} --> {_srt_time(t['end_seconds'])}\n{text}\n")
         _atomic_text(srt_target, "\n".join(cues))
         srt_path = _abs(srt_target)
 
@@ -585,6 +805,9 @@ def cmd_export(args) -> dict:
         "files": files,
         "merged": merged_info,
         "timings": timings,
+        "sentence_timings": sentence_timings,
+        "timing_source": "sentence_synthesis" if sentence_timings is not None else None,
+        "srt_level": args.srt_level,
         "text_files": text_files,
         "srt": srt_path,
         "warnings": warnings,
@@ -621,13 +844,14 @@ def cmd_batch(args) -> dict:
         for t in checks:
             if t.exists():
                 raise Aiv2Error("E_OUTPUT", f"output exists: {t}; choose another --out-dir or add --force")
-    language = manifest.get("language", "standard")
-    if language != "standard":
-        raise Aiv2Error("E_ARG", "only the standard Japanese dictionary is supported")
+    language = project.check_language(manifest.get("language", "standard"), "E_ARG")
+    word_dict = _compile_word_dict(args)
     chars = project.load_characters()
     built = []
     outputs = []
     with engine.EngineSession() as sess:
+        if word_dict:
+            sess.set_word_dict(word_dict)
         for i, spec in enumerate(blocks_spec):
             if not isinstance(spec, dict):
                 raise Aiv2Error("E_ARG", f"manifest block {i} is not an object")
@@ -637,16 +861,15 @@ def cmd_batch(args) -> dict:
             if "voice" not in spec:
                 raise Aiv2Error("E_ARG", f"manifest block {i} needs voice")
             ch = project.resolve_voice(str(spec["voice"]), chars)
-            block_language = spec.get("language", language)
-            if block_language != "standard":
-                raise Aiv2Error("E_ARG", "only the standard Japanese dictionary is supported")
+            block_language = project.check_language(spec.get("language", language), "E_ARG")
             b = project.build_block(sess, text=text, character=ch,
                                     volume=spec.get("volume"), speed=spec.get("speed"),
                                     pitch=spec.get("pitch"), emph=spec.get("emph"),
                                     styles=spec.get("styles"), language=block_language,
                                     encoding=args.encoding)
             built.append(b)
-            rec = {"block": i, "id": spec.get("id"), "voice": ch["name"], "text": text}
+            rec = {"block": i, "id": spec.get("id"), "voice": ch["name"], "text": text,
+                   "language": block_language}
             if do_render:
                 body = json.loads(b["imkana"])["body"] if args.encoding == "plain" else sess.decode_imkana(b["imkana"])
                 params = project.slider_params(b, ch)
@@ -672,6 +895,13 @@ def _add_json_flag(p: argparse.ArgumentParser) -> None:
                    help="JSON 输出（本来也是默认输出，保留此开关便于统一调用）")
     p.add_argument("--compact", action="store_true", default=argparse.SUPPRESS,
                    help="输出单行 JSON（省 token）")
+
+
+def _add_dict_flags(p: argparse.ArgumentParser) -> None:
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--dict", metavar="PATH",
+                   help="编译时加载该单词词典（wdic）；默认加载编辑器配置的 user.wdic")
+    g.add_argument("--no-dict", action="store_true", help="编译时不加载单词词典")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -704,8 +934,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--pitch", type=float)
     sp.add_argument("--emph", type=float)
     sp.add_argument("--styles", help='JSON 风格的强度，如 {"J":0.2}')
-    sp.add_argument("--language", choices=["standard"], default="standard",
-                    help="currently only the standard Japanese dictionary is supported")
+    sp.add_argument("--language", choices=list(project.LANGUAGES), default="standard",
+                    help="语言词典：standard（默认）或 kansai")
+    _add_dict_flags(sp)
     sp.add_argument("--encoding", choices=["plain", "basic"], default="plain")
     sp.add_argument("--force", action="store_true")
     _add_json_flag(sp)
@@ -717,6 +948,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ops", help="JSON 数组字符串，或 - 从 stdin 读")
     sp.add_argument("--ops-file")
     sp.add_argument("--encoding", choices=["keep", "plain", "basic"], default="keep")
+    _add_dict_flags(sp)
     sp.add_argument("--force", action="store_true")
     _add_json_flag(sp)
     sp.set_defaults(func=cmd_edit)
@@ -725,6 +957,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("project")
     sp.add_argument("--out-dir", required=True)
     sp.add_argument("--blocks", help="逗号分隔的块下标，默认全部")
+    sp.add_argument("--language", choices=list(project.LANGUAGES),
+                    help="覆盖工程中记录的语言")
     sp.add_argument("--force", action="store_true")
     _add_json_flag(sp)
     sp.set_defaults(func=cmd_render)
@@ -734,6 +968,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out-dir")
     sp.add_argument("--no-render", action="store_true", help="只建工程，不合成 WAV")
     sp.add_argument("--encoding", choices=["plain", "basic"], default="plain")
+    _add_dict_flags(sp)
     sp.add_argument("--force", action="store_true")
     _add_json_flag(sp)
     sp.set_defaults(func=cmd_batch)
@@ -764,10 +999,45 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--gain-db", type=float, default=0.0, help="对所有块统一施加的增益（dB）")
     sp.add_argument("--write-text", action="store_true", help="为每个输出音频另写同名 .txt 台词")
     sp.add_argument("--srt", action="store_true", help="按合并时间轴写同名 .srt 字幕（需 merged/both）")
+    sp.add_argument("--srt-level", choices=["block", "sentence"], default="block",
+                    help="字幕切分粒度：block（默认，每块一条）或 sentence（每句一条）")
+    sp.add_argument("--language", choices=list(project.LANGUAGES),
+                    help="覆盖工程中记录的语言")
     sp.add_argument("--report", help="把完整 JSON 报告另存到该路径")
     sp.add_argument("--force", action="store_true")
     _add_json_flag(sp)
     sp.set_defaults(func=cmd_export)
+
+    sp = sub.add_parser("dict", help="查看和编辑编辑器单词词典（user.wdic）")
+    dsub = sp.add_subparsers(dest="dict_command", required=True)
+
+    dp = dsub.add_parser("list", help="列出单词条目")
+    dp.add_argument("--file")
+    _add_json_flag(dp)
+    dp.set_defaults(func=cmd_dict_list)
+
+    dp = dsub.add_parser("check", help="校验词典文件格式")
+    dp.add_argument("--file")
+    _add_json_flag(dp)
+    dp.set_defaults(func=cmd_dict_check)
+
+    dp = dsub.add_parser("add", help="增加或替换一个单词条目（写入前自动备份）")
+    dp.add_argument("--surface", required=True, help="見出し")
+    dp.add_argument("--reading", required=True, help="全角片假名读音")
+    dp.add_argument("--pos", required=True, help="品詞，如 名詞-一般")
+    dp.add_argument("--priority", required=True, type=int, help="優先度，>=1，数字越小越优先")
+    dp.add_argument("--accent", required=True, help="アクセント指定，如 1-5:*")
+    dp.add_argument("--file")
+    dp.add_argument("--replace", action="store_true", help="同见出し同品詞已存在时替换")
+    _add_json_flag(dp)
+    dp.set_defaults(func=cmd_dict_add)
+
+    dp = dsub.add_parser("remove", help="删除一个单词条目（写入前自动备份）")
+    dp.add_argument("--surface", required=True, help="見出し")
+    dp.add_argument("--pos", help="品詞；同名条目多于一个时必须给")
+    dp.add_argument("--file")
+    _add_json_flag(dp)
+    dp.set_defaults(func=cmd_dict_remove)
 
     return p
 

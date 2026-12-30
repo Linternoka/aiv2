@@ -1,6 +1,6 @@
 # aiv2
 
-A.I.VOICE2 Editor 2.15.1 的命令行工具：从文本生成 `.aieprojx`，查看或修改重音、停顿和声学参数，直接合成或导出 WAV / FLAC / MP3 / OGG / Opus / M4A。
+A.I.VOICE2 Editor 2.15.1 的命令行工具：从文本生成 `.aieprojx`，查看或修改重音、停顿、句尾語尾和声学参数，管理单词词典，直接合成或导出 WAV / FLAC / MP3 / OGG / Opus / M4A。
 
 ![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
@@ -16,7 +16,7 @@ A.I.VOICE2 Editor 2.15.1 的命令行工具：从文本生成 `.aieprojx`，查�
 - Windows 10/11 x64；需要 A.I.VOICE2 Editor **2.15.1.0**。
 - 原版编辑器正在运行并已完成登录。aiv2 不启动、不登录编辑器，也不修改安装目录。
 - Python 3.10+，核心只依赖标准库。
-- 需要的声库：`琴葉 茜(NV)`（`akane`）、`琴葉 葵(NV)`（`aoi`）；目前只支持 standard 日语。
+- 需要的声库：`琴葉 茜(NV)`（`akane`）、`琴葉 葵(NV)`（`aoi`）；支持 `standard` 和 `kansai` 两种日语语言词典。
 - 非 WAV、重采样或立体声导出需要 `ffmpeg`；仅导出 48 kHz 单声道 WAV 时不需要。`ffprobe` 可选。
 
 ## 快速开始
@@ -51,12 +51,13 @@ python -m aiv2 export "$work\edited.aieprojx" --out-dir "$work\final" --layout b
 | `render` | 合成 48 kHz 单声道 WAV |
 | `export` | 导出多格式成品，可合并、裁剪、加字幕 |
 | `batch` | 按清单批量生成工程和音频 |
+| `dict` | 查看、校验、增删编辑器单词词典（`user.wdic`） |
 
 所有命令支持 `--compact`（单行 JSON），完整选项见 `python -m aiv2 <command> --help`。
 
 ## 文档
 
-- 详细用法（ops、导出、批量、错误码、已知限制）：[docs/使用说明.md](docs/使用说明.md)
+- 详细用法（ops、词典、导出、批量、错误码、已知限制）：[docs/使用说明.md](docs/使用说明.md)
 - 开发与维护约定：[AGENTS.md](AGENTS.md)
 - 许可证：[LICENSE](LICENSE)
 

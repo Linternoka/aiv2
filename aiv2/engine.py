@@ -13,8 +13,10 @@ import ctypes.wintypes as wt
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 
 from . import Aiv2Error
@@ -179,6 +181,9 @@ class _Lib:
         self.set_sink = self._fn("ai_Talker_setSink", [P, P], I)
         self.sink_new = self._fn("ai_TtsCallbackSink_new", [P, P], P)
         self.sink_delete = self._fn("ai_TtsCallbackSink_delete", [P], None)
+        self.worddic_to_bin = self._fn("ai_UserWordDicParser_toBinDic", [C, C], I)
+        self.load_user_worddic = self._fn("ai_Talker_loadUserWordDic", [P, C, C, I], I)
+        self.unload_user_worddic = self._fn("ai_Talker_unloadUserWordDic", [P, C], I)
 
 
 _LIB: _Lib | None = None
@@ -217,6 +222,10 @@ class EngineSession:
         self._loaded_lang: set[str] = set()
         self._voice = None
         self._lang = None
+        self._word_dict_path: Path | None = None
+        self._word_dict_tmp: Path | None = None
+        self._word_dict_key = "aiv2user"
+        self._loaded_word_dict: tuple[str, str | None, str | None] | None = None
 
     def open(self) -> "EngineSession":
         if self._opened:
@@ -245,6 +254,12 @@ class EngineSession:
 
     def close(self) -> None:
         if self._talker is not None and self.L is not None:
+            if self._loaded_word_dict is not None:
+                try:
+                    self.L.unload_user_worddic(self._talker, self._word_dict_key.encode("utf-8"))
+                except Exception:
+                    pass
+                self._loaded_word_dict = None
             try:
                 self.L.set_sink(self._talker, None)
             except Exception:
@@ -254,6 +269,9 @@ class EngineSession:
             except Exception:
                 pass
             self._talker = None
+        if self._word_dict_tmp is not None:
+            shutil.rmtree(self._word_dict_tmp, ignore_errors=True)
+            self._word_dict_tmp = None
         if self._opened and self.L is not None:
             try:
                 self.L.terminate(ctypes.byref(self._cfg))
@@ -341,6 +359,56 @@ class EngineSession:
             raise Aiv2Error("E_IMKANA_ENCODE", f"anti_analyze encode failed: rc={rc}")
         return {"header": header, "body": out.raw[:olen.value].decode("ascii")}
 
+    def set_word_dict(self, path) -> None:
+        """Register a word dictionary (wdic text) to load before compiling."""
+        p = Path(path).resolve() if path else None
+        if p is not None and not p.is_file():
+            raise Aiv2Error("E_DICT", f"word dictionary not found: {p}")
+        if p != self._word_dict_path:
+            if self._loaded_word_dict is not None and self._talker is not None and self.L is not None:
+                try:
+                    self.L.unload_user_worddic(self._talker, self._word_dict_key.encode("utf-8"))
+                except Exception:
+                    pass
+                self._loaded_word_dict = None
+            self._word_dict_path = p
+
+    def _ensure_word_dict(self) -> None:
+        """Convert the registered wdic to a binary package and load it."""
+        if self._word_dict_path is None or self._talker is None or self.L is None:
+            return
+        want = (str(self._word_dict_path), self._voice, self._lang)
+        if self._loaded_word_dict == want:
+            return
+        L = self.L
+        if self._loaded_word_dict is not None:
+            try:
+                L.unload_user_worddic(self._talker, self._word_dict_key.encode("utf-8"))
+            except Exception:
+                pass
+            self._loaded_word_dict = None
+        if self._word_dict_tmp is None:
+            self._word_dict_tmp = Path(tempfile.mkdtemp(prefix="aiv2-wdic-"))
+        try:
+            src = self._word_dict_tmp / "src.wdic"
+            shutil.copyfile(self._word_dict_path, src)
+            bin_dir = self._word_dict_tmp / "uwdic"
+            shutil.rmtree(bin_dir, ignore_errors=True)
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            src_b, bin_b = str(src).encode("utf-8"), str(bin_dir).encode("utf-8")
+            # toBinDic(binDir, txtPath): the output directory comes FIRST.
+            rc = L.worddic_to_bin(bin_b, src_b)
+            if rc != 0 or not any(bin_dir.iterdir()):
+                raise Aiv2Error("E_DICT", f"word dictionary conversion failed: rc={rc}")
+            rc = L.load_user_worddic(self._talker, self._word_dict_key.encode("utf-8"), bin_b, 0)
+            if rc != 0:
+                raise Aiv2Error("E_DICT", f"ai_Talker_loadUserWordDic failed: {rc}")
+            self._loaded_word_dict = want
+        except Aiv2Error:
+            raise
+        except OSError as exc:
+            raise Aiv2Error("E_DICT", f"word dictionary setup failed: {exc}") from exc
+
     # --- Talker / text analysis / synthesis ---------------------------------------
 
     def _ensure_talker(self, voice_key: str, language: str = "standard"):
@@ -381,6 +449,7 @@ class EngineSession:
             if rc != 0:
                 raise Aiv2Error("E_VOICE", f"ai_Talker_selectVoiceDic failed: {rc}")
             self._voice = voice_key
+        self._ensure_word_dict()
         return self._talker
 
     def _apply_config(self, voice_key: str, language: str, *, rate=1.0, pitch=1.0,

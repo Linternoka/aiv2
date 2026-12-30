@@ -1,0 +1,7 @@
+{
+  "render": false,
+  "language": "kansai",
+  "blocks": [
+    {"id": "greeting", "text": "おはようございます。", "voice": "akane"}
+  ]
+}
