@@ -184,6 +184,8 @@ class _Lib:
         self.worddic_to_bin = self._fn("ai_UserWordDicParser_toBinDic", [C, C], I)
         self.load_user_worddic = self._fn("ai_Talker_loadUserWordDic", [P, C, C, I], I)
         self.unload_user_worddic = self._fn("ai_Talker_unloadUserWordDic", [P, C], I)
+        self.load_user_ekeyword = self._fn("ai_Talker_loadUserEKeywordRepDicFromText", [P, C, C], I)
+        self.unload_user_ekeyword = self._fn("ai_Talker_unloadUserEKeywordRepDic", [P, C], I)
 
 
 _LIB: _Lib | None = None
@@ -226,31 +228,46 @@ class EngineSession:
         self._word_dict_tmp: Path | None = None
         self._word_dict_key = "aiv2user"
         self._loaded_word_dict: tuple[str, str | None, str | None] | None = None
+        self._phrase_dict_path: Path | None = None
+        self._symbol_dict_path: Path | None = None
+        self._loaded_aux_dicts: dict[str, str] = {}
+        self._aux_dict_keys = {"phrase": "aiv2pdic", "symbol": "aiv2sdic"}
 
     def open(self) -> "EngineSession":
         if self._opened:
             return self
         L = _lib()
         self.L = L
-        r = L.cfg_init(ctypes.byref(self._cfg))
-        if r != 0:
-            raise Aiv2Error("E_ENGINE", f"ai_ttsLibraryConfigInitialize failed: {r}")
-        r = L.lib_init(ctypes.byref(self._cfg))
-        if r not in (0, -5):
-            raise Aiv2Error("E_ENGINE", f"ai_ttsLibraryInitialize failed: {r}")
-        pid = _find_editor_pid()
-        self.editor_pid = pid
-        s1, s2 = _read_license_strings(pid)
-        rc = L.auth(str(LIC_PATH).encode("utf-8"), s2, s1)
-        if rc != 0:
-            rc = L.auth(str(LIC_PATH).encode("utf-8"), s1, s2)
-        if rc != 0:
-            raise Aiv2Error("E_ENGINE_AUTH", f"ai_ttsLibraryAuthenticate failed: {rc}")
-        flag = ctypes.c_uint8.from_address(L.handle._handle + 0x3A62DD).value
-        if flag != 1:
-            raise Aiv2Error("E_ENGINE_AUTH", "engine authentication flag is not set")
-        self._opened = True
-        return self
+        initialized = False
+        try:
+            r = L.cfg_init(ctypes.byref(self._cfg))
+            if r != 0:
+                raise Aiv2Error("E_ENGINE", f"ai_ttsLibraryConfigInitialize failed: {r}")
+            r = L.lib_init(ctypes.byref(self._cfg))
+            if r not in (0, -5):
+                raise Aiv2Error("E_ENGINE", f"ai_ttsLibraryInitialize failed: {r}")
+            initialized = r == 0
+            pid = _find_editor_pid()
+            self.editor_pid = pid
+            s1, s2 = _read_license_strings(pid)
+            rc = L.auth(str(LIC_PATH).encode("utf-8"), s2, s1)
+            if rc != 0:
+                rc = L.auth(str(LIC_PATH).encode("utf-8"), s1, s2)
+            if rc != 0:
+                raise Aiv2Error("E_ENGINE_AUTH", f"ai_ttsLibraryAuthenticate failed: {rc}")
+            flag = ctypes.c_uint8.from_address(L.handle._handle + 0x3A62DD).value
+            if flag != 1:
+                raise Aiv2Error("E_ENGINE_AUTH", "engine authentication flag is not set")
+            self._opened = True
+            return self
+        except BaseException:
+            if initialized:
+                try:
+                    L.terminate(ctypes.byref(self._cfg))
+                except Exception:
+                    pass
+            self.editor_pid = None
+            raise
 
     def close(self) -> None:
         if self._talker is not None and self.L is not None:
@@ -260,6 +277,12 @@ class EngineSession:
                 except Exception:
                     pass
                 self._loaded_word_dict = None
+            for key in list(self._loaded_aux_dicts):
+                try:
+                    self.L.unload_user_ekeyword(self._talker, key.encode("utf-8"))
+                except Exception:
+                    pass
+            self._loaded_aux_dicts.clear()
             try:
                 self.L.set_sink(self._talker, None)
             except Exception:
@@ -269,6 +292,12 @@ class EngineSession:
             except Exception:
                 pass
             self._talker = None
+        # A later open() creates a fresh talker and must load languages and
+        # voices into it again, even when the same session object is reused.
+        self._loaded_voice.clear()
+        self._loaded_lang.clear()
+        self._voice = None
+        self._lang = None
         if self._word_dict_tmp is not None:
             shutil.rmtree(self._word_dict_tmp, ignore_errors=True)
             self._word_dict_tmp = None
@@ -409,6 +438,47 @@ class EngineSession:
         except OSError as exc:
             raise Aiv2Error("E_DICT", f"word dictionary setup failed: {exc}") from exc
 
+    def set_phrase_dict(self, path) -> None:
+        """Register an Editor user phrase dictionary (.pdic)."""
+        self._set_aux_dict("phrase", path)
+
+    def set_symbol_dict(self, path) -> None:
+        """Register an Editor symbol-pause dictionary (.sdic)."""
+        self._set_aux_dict("symbol", path)
+
+    def _set_aux_dict(self, kind: str, path) -> None:
+        p = Path(path).resolve() if path else None
+        if p is not None and not p.is_file():
+            raise Aiv2Error("E_DICT", f"{kind} dictionary not found: {p}")
+        attr = f"_{kind}_dict_path"
+        setattr(self, attr, p)
+
+    def _ensure_aux_dicts(self) -> None:
+        """Load registered pdic/sdic text dictionaries into the current talker."""
+        if self._talker is None or self.L is None:
+            return
+        L = self.L
+        for kind in ("phrase", "symbol"):
+            path = getattr(self, f"_{kind}_dict_path")
+            key = self._aux_dict_keys[kind].encode("utf-8")
+            want = str(path) if path is not None else None
+            if self._loaded_aux_dicts.get(kind) == want:
+                continue
+            if kind in self._loaded_aux_dicts:
+                try:
+                    L.unload_user_ekeyword(self._talker, key)
+                except Exception:
+                    pass
+                self._loaded_aux_dicts.pop(kind, None)
+            if path is None:
+                continue
+            # The Editor passes the file path to this "FromText" entry point;
+            # the engine reads and converts the ekdic file itself.
+            rc = L.load_user_ekeyword(self._talker, key, str(path).encode("utf-8"))
+            if rc != 0:
+                raise Aiv2Error("E_DICT", f"ai_Talker_loadUserEKeywordRepDicFromText failed for {kind}: {rc}")
+            self._loaded_aux_dicts[kind] = want
+
     # --- Talker / text analysis / synthesis ---------------------------------------
 
     def _ensure_talker(self, voice_key: str, language: str = "standard"):
@@ -450,6 +520,7 @@ class EngineSession:
                 raise Aiv2Error("E_VOICE", f"ai_Talker_selectVoiceDic failed: {rc}")
             self._voice = voice_key
         self._ensure_word_dict()
+        self._ensure_aux_dicts()
         return self._talker
 
     def _apply_config(self, voice_key: str, language: str, *, rate=1.0, pitch=1.0,

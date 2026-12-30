@@ -58,6 +58,57 @@ class OpTests(unittest.TestCase):
         self.assertEqual(b, self.acc)
         self.assertEqual(r["accentUp"], [3, 2])
 
+    def test_accent_up_syncs_down_for_unaccented_and_rejects_bad_down(self):
+        b = copy.deepcopy(self.base)
+        r = project._op_accent(b, {"sentence": 0, "accent": 2, "up": 0})
+        self.assertEqual(b["sentences"][0]["accents"][2]["accentDown"], 0)
+        self.assertEqual(r["accentDown"], [2, 0])
+        with self.assertRaises(Aiv2Error):
+            project._op_accent(b, {"sentence": 0, "accent": 0, "up": 4})
+        b = copy.deepcopy(self.base)
+        project._op_accent_down(b, {"sentence": 0, "accent": 2, "down": 2})
+        with self.assertRaises(Aiv2Error):
+            project._op_accent(b, {"sentence": 0, "accent": 2, "up": 3})
+
+    def test_accent_down_changes_only_down(self):
+        b = copy.deepcopy(self.base)
+        r = project._op_accent_down(b, {"sentence": 0, "accent": 2, "down": 3})
+        self.assertEqual(b["sentences"][0]["accents"][2]["accentDown"], 3)
+        self.assertEqual(b["sentences"][0]["accents"][2]["accentUp"], 1)
+        self.assertEqual(r["accentDown"], [2, 3])
+        r = project._op_accent_down(b, {"sentence": 0, "accent": 0, "accentDown": 0})
+        self.assertEqual(r["accentDown"], [0, 0])
+
+    def test_accent_down_invalid(self):
+        b = copy.deepcopy(self.base)
+        for args in ({"sentence": 0, "accent": 0},                 # missing down
+                     {"sentence": 0, "accent": 0, "down": 2},     # below accentUp
+                     {"sentence": 0, "accent": 1, "down": 1},     # up=0 needs down=0
+                     {"sentence": 0, "accent": 2, "down": 9},     # beyond mora count
+                     {"sentence": 0, "accent": 2, "down": -1},
+                     {"sentence": 0, "accent": 9, "down": 0}):
+            with self.subTest(args=args):
+                with self.assertRaises(Aiv2Error):
+                    project._op_accent_down(b, args)
+
+    def test_bound_changes_raw_marker_only(self):
+        b = copy.deepcopy(self.base)
+        before = copy.deepcopy(b)
+        r = project._op_bound(b, {"sentence": 0, "accent": 0, "value": "$1"})
+        self.assertEqual(r["bound"], ["|0", "$1"])
+        self.assertTrue(r["raw_only"])
+        self.assertEqual(b["sentences"][0]["accents"][0]["bound"], "$1")
+        self.assertEqual(b["sentences"][0]["timeline"], before["sentences"][0]["timeline"])
+        self.assertEqual(b["sentences"][0]["controls"], before["sentences"][0]["controls"])
+        r = project._op_bound(b, {"sentence": 0, "accent": 0, "bound": "/1"})
+        self.assertEqual(r["bound"], ["$1", "/1"])
+        for bad in ("", "$", "1", "bad", "$3", "/9", "|10", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(Aiv2Error):
+                    project._op_bound(b, {"sentence": 0, "accent": 0, "value": bad})
+        with self.assertRaises(Aiv2Error):
+            project._op_bound(b, {"sentence": 0, "accent": 0})
+
     def test_short_pause_matches_gui_sample(self):
         b = copy.deepcopy(self.base)
         project._op_pause(b, {"sentence": 0, "before_accent": 1, "kind": "short"})
@@ -93,12 +144,39 @@ class OpTests(unittest.TestCase):
         for c in b["sentences"][0]["controls"]:
             self.assertFalse(any("SILENCE" in t for t in c.get("tags", [])))
 
+    def test_pause_none_removes_bare_silence_tag(self):
+        b = copy.deepcopy(self.base)
+        b["sentences"][0].setdefault("controls", []).append(
+            {"position": 0, "tags": ["SILENCE msec=700"]})
+        project._op_pause(b, {"sentence": 0, "at": "start", "kind": "none"})
+        self.assertFalse(any("SILENCE" in t for c in b["sentences"][0]["controls"]
+                             for t in c.get("tags", [])))
+
+    def test_null_controls_and_tags_are_normalized(self):
+        b = copy.deepcopy(self.base)
+        b["sentences"][0]["controls"] = None
+        project._op_pause(b, {"sentence": 0, "before_accent": 1, "kind": "short"})
+        self.assertIsInstance(b["sentences"][0]["controls"], list)
+        b["sentences"][0]["controls"] = None
+        project._op_pause(b, {"sentence": 0, "at": "start", "kind": "any", "ms": 300})
+        self.assertTrue(any("SILENCE" in t for c in b["sentences"][0]["controls"]
+                            for t in c.get("tags", [])))
+        b = copy.deepcopy(self.base)
+        b["sentences"][0]["controls"] = [{"position": 3, "tags": None}]
+        project._op_phrase_param(minimal_block(), b, {"sentence": 0, "accent": 1, "speed": 1.2})
+        self.assertIsInstance(b["sentences"][0]["controls"][0]["tags"], list)
+        self.assertIn("(RATE absspeed=1.2)", control_at(b, 3)["tags"])
+
     def test_invalid_targets(self):
         b = copy.deepcopy(self.base)
         with self.assertRaises(Aiv2Error):
             project._op_pause(b, {"sentence": 0, "before_accent": 0, "kind": "short"})
         with self.assertRaises(Aiv2Error):
             project._op_pause(b, {"sentence": 0, "before_accent": 1, "kind": "any", "ms": 79})
+        with self.assertRaises(Aiv2Error):
+            project._op_pause(b, {"sentence": 0, "before_accent": 1, "kind": "any", "ms": 500.5})
+        with self.assertRaises(Aiv2Error):
+            project._op_pause(b, {"sentence": 0, "at": "start", "kind": "any", "ms": 500.5})
         with self.assertRaises(Aiv2Error):
             project._op_accent(b, {"sentence": 0, "accent": 0, "up": 99})
         with self.assertRaises(Aiv2Error):
@@ -169,6 +247,21 @@ class OpTests(unittest.TestCase):
         restore = [x for x in r["restored_at"] if x["sentence"] == 1]
         self.assertEqual(restore, [{"sentence": 1, "position": 0, "tag": "(RATE absspeed=0.99)"}])
         self.assertEqual(control_at(body, 0, 1)["tags"], ["(RATE absspeed=0.99)"])
+
+    def test_phrase_param_keeps_explicit_control_in_intermediate_sentence(self):
+        block = minimal_block()
+        s0 = copy.deepcopy(self.base["sentences"][0])
+        s1 = copy.deepcopy(self.base["sentences"][0])
+        s1["accents"] = []
+        s1["timeline"] = [{"type": "pause", "pause": "eos"}]
+        s1["controls"] = [{"position": 0, "tags": ["(RATE absspeed=1.8)"]}]
+        s2 = copy.deepcopy(self.base["sentences"][0])
+        s2["controls"] = []
+        body = {"sentences": [s0, s1, s2]}
+        r = project._op_phrase_param(block, body, {"sentence": 0, "accent": 2, "speed": 1.3})
+        self.assertEqual(r["restored_at"], [])
+        self.assertEqual(s1["controls"], [{"position": 0, "tags": ["(RATE absspeed=1.8)"]}])
+        self.assertFalse(any("RATE" in t for c in s2["controls"] for t in c.get("tags", [])))
 
     def test_sequential_phrase_params_restore_correctly(self):
         block = minimal_block()
@@ -302,6 +395,18 @@ class OpTests(unittest.TestCase):
                 with self.assertRaises(Aiv2Error):
                     project._op_param(minimal_block(), copy.deepcopy(self.base), bad)
 
+    def test_resolved_params_rejects_bool_and_non_numeric(self):
+        ch = {"name": "dummy", "voice": "dummy", "alias": "dummy",
+              "defaults": {"volume": 1.0, "speed": 1.0, "pitch": 1.0,
+                           "emph": 1.0, "styles": {"J": 0.0}}}
+        for kw in ({"speed": "fast"}, {"volume": []}, {"speed": True},
+                   {"styles": {"J": True}}, {"styles": {"J": []}}):
+            with self.subTest(kw=kw):
+                with self.assertRaises(Aiv2Error) as cm:
+                    project._resolved_params(ch, **kw)
+                self.assertEqual(cm.exception.code, "E_PARAM")
+        self.assertEqual(project._resolved_params(ch, speed="1.2")["speed"], 1.2)
+
     def test_apply_ops_is_transactional_on_failure(self):
         class FakeSession:
             def decode_imkana(self, wrapper):
@@ -310,7 +415,7 @@ class OpTests(unittest.TestCase):
             def make_wrapper(self, body, encryption, header=None):
                 return {"header": {"contentType": "imkana", "version": [1, 0, 0],
                                    "encryption": encryption},
-                        "body": copy.deepcopy(body) if encryption == "plain" else "fake"}
+                        "body": copy.deepcopy(body)}
 
         wrapper = {"header": {"contentType": "imkana", "version": [1, 0, 0], "encryption": "plain"},
                    "body": copy.deepcopy(self.base)}
@@ -334,8 +439,7 @@ class _FakeSession:
     def make_wrapper(self, body, encryption, header=None):
         h = dict(header or {"contentType": "imkana", "version": [1, 0, 0]})
         h["encryption"] = encryption
-        return {"header": h,
-                "body": copy.deepcopy(body) if encryption == "plain" else "fake"}
+        return {"header": h, "body": copy.deepcopy(body)}
 
 
 class NewOpTests(unittest.TestCase):
@@ -434,6 +538,16 @@ class NewOpTests(unittest.TestCase):
             project._op_accent_split(copy.deepcopy(self.base),
                                      {"sentence": 0, "accent": 0, "at": 3})
 
+    def test_accent_split_clamps_down_to_first_part(self):
+        body = copy.deepcopy(self.base)
+        body["sentences"][0]["accents"][0]["accentDown"] = 3
+        r = project._op_accent_split(body, {"sentence": 0, "accent": 0, "at": 2})
+        acc = body["sentences"][0]["accents"][0]
+        self.assertEqual(acc["accentUp"], 2)
+        self.assertEqual(acc["accentDown"], 2)
+        self.assertEqual(r["accentDown"], [3, 2])
+        self.assertTrue(r["clamped_down"])
+
     def test_accent_merge_and_refuse_pause(self):
         body = copy.deepcopy(self.base)
         r = project._op_accent_merge(body, {"sentence": 0, "accent": 1})
@@ -493,6 +607,139 @@ class NewOpTests(unittest.TestCase):
             project.apply_ops(doc, _FakeSession(),
                               [{"op": "block_add", "text": "x", "voice": "dummy",
                                 "language": "english"}])
+
+    def test_block_add_into_empty_project_is_saved(self):
+        doc = {"version": "3.1", "textblocks": []}
+        fake_ch = {"name": "dummy", "voice": "dummy", "alias": "dummy",
+                   "defaults": {"volume": 1.0, "speed": 1.0, "pitch": 1.0,
+                                "emph": 1.0, "styles": {}}}
+        built = {"engine": "AITalk", "character": "dummy", "text": "追加",
+                 "imkana": json.dumps({"header": {"contentType": "imkana",
+                                                  "version": [1, 0, 0],
+                                                  "encryption": "plain"},
+                                       "body": {"sentences": []}}),
+                 "tuning": {}, "characterForReconstruction": {}}
+        with mock.patch.object(project, "load_characters", return_value=[fake_ch]), \
+                mock.patch.object(project, "build_block", return_value=built):
+            res = project.apply_ops(doc, _FakeSession(), [
+                {"op": "block_add", "text": "追加", "voice": "dummy"},
+            ])
+        self.assertEqual(len(doc["textblocks"]), 1)
+        self.assertEqual(doc["textblocks"][0]["text"], "追加")
+        self.assertEqual(res["touched_blocks"], [0])
+
+    def _multi_sentence_doc(self):
+        sent = copy.deepcopy(self.base["sentences"][0])
+        body = {"metadata": {"dialect": "unknown"},
+                "sentences": [copy.deepcopy(sent), copy.deepcopy(sent)]}
+        wrapper = {"header": {"contentType": "imkana", "version": [1, 0, 0],
+                              "encryption": "plain"}, "body": body}
+        tuning = minimal_block()["tuning"]
+        tuning["diffDetail"] = {"sentenceList": [{"n": 1}, {"n": 2}]}
+        block = {"engine": "AITalk", "character": "dummy",
+                 "language": "standard", "text": "きょうはいい。きょうはいい。",
+                 "imkana": json.dumps(wrapper, ensure_ascii=False),
+                 "tuning": tuning,
+                 "characterForReconstruction": {"voice": "dummy"}}
+        return {"version": "3.1", "textblocks": [block]}
+
+    def test_block_split_preserves_sentences_tuning_and_language(self):
+        doc = self._multi_sentence_doc()
+        res = project.apply_ops(doc, _FakeSession(), [{"op": "block_split", "block": 0}])
+        self.assertEqual(len(doc["textblocks"]), 2)
+        self.assertEqual([b["text"] for b in doc["textblocks"]],
+                         ["きょうはいい。", "きょうはいい。"])
+        self.assertEqual(res["touched_blocks"], [0, 1])
+        for i, block in enumerate(doc["textblocks"]):
+            self.assertEqual(block["language"], "standard")
+            wrapper = project.project_imkana_wrapper(block)
+            self.assertEqual(len(wrapper["body"]["sentences"]), 1)
+            self.assertEqual(wrapper["body"]["sentences"][0]["accents"],
+                             self.base["sentences"][0]["accents"])
+            self.assertEqual(block["tuning"]["diffDetail"]["sentenceList"],
+                             [{"n": i + 1}])
+            self.assertEqual(block["tuning"]["slider"],
+                             self._multi_sentence_doc()["textblocks"][0]["tuning"]["slider"])
+
+    def test_block_merge_roundtrip_and_reject_mismatch(self):
+        doc = self._multi_sentence_doc()
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_split", "block": 0}])
+        res = project.apply_ops(doc, _FakeSession(), [{"op": "block_merge", "block": 0}])
+        self.assertEqual(len(doc["textblocks"]), 1)
+        block = doc["textblocks"][0]
+        self.assertEqual(block["text"], "きょうはいい。きょうはいい。")
+        self.assertEqual(len(project.project_imkana_wrapper(block)["body"]["sentences"]), 2)
+        self.assertEqual(block["tuning"]["diffDetail"]["sentenceList"],
+                         [{"n": 1}, {"n": 2}])
+        self.assertEqual(res["applied"][0]["type"], "block_merge")
+        bad = copy.deepcopy(doc)
+        bad["textblocks"][0]["tuning"]["slider"]["speed"] = 1.2
+        project.apply_ops(bad, _FakeSession(), [{"op": "block_split", "block": 0}])
+        bad["textblocks"][1]["tuning"]["slider"]["speed"] = 1.1
+        with self.assertRaises(Aiv2Error):
+            project.apply_ops(bad, _FakeSession(), [{"op": "block_merge", "block": 0}])
+        bad = self._multi_sentence_doc()
+        bad["textblocks"][0]["text"] = "きょうはいい"
+        with self.assertRaises(Aiv2Error):
+            project.apply_ops(bad, _FakeSession(), [{"op": "block_split", "block": 0}])
+
+    def test_block_merge_rejects_reassigned_closing_quote(self):
+        doc = self._multi_sentence_doc()
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_split", "block": 0}])
+        doc["textblocks"][0]["text"] = "こんにちは。"
+        doc["textblocks"][1]["text"] = "」と言った。"
+        with self.assertRaises(Aiv2Error):
+            project.apply_ops(doc, _FakeSession(), [{"op": "block_merge", "block": 0}])
+
+    def test_block_merge_requires_equal_unknown_fields(self):
+        doc = self._multi_sentence_doc()
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_split", "block": 0}])
+        doc["textblocks"][1]["note"] = "right only"
+        with self.assertRaises(Aiv2Error):
+            project.apply_ops(doc, _FakeSession(), [{"op": "block_merge", "block": 0}])
+        doc["textblocks"][0]["note"] = "same"
+        doc["textblocks"][1]["note"] = "same"
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_merge", "block": 0}])
+        self.assertEqual(doc["textblocks"][0]["note"], "same")
+
+    def test_block_split_merge_and_duplicate_respect_encoding(self):
+        doc = self._multi_sentence_doc()
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_split", "block": 0}],
+                          encoding="basic")
+        for block in doc["textblocks"]:
+            self.assertEqual(project.project_imkana_wrapper(block)["header"]["encryption"], "basic")
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_merge", "block": 0}],
+                          encoding="plain")
+        wrapper = project.project_imkana_wrapper(doc["textblocks"][0])
+        self.assertEqual(wrapper["header"]["encryption"], "plain")
+        self.assertEqual(len(wrapper["body"]["sentences"]), 2)
+        doc = self._multi_sentence_doc()
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_duplicate", "block": 0}],
+                          encoding="basic")
+        self.assertEqual(
+            project.project_imkana_wrapper(doc["textblocks"][0])["header"]["encryption"], "plain")
+        self.assertEqual(
+            project.project_imkana_wrapper(doc["textblocks"][1])["header"]["encryption"], "basic")
+
+    def test_block_split_merge_tolerates_empty_detail_containers(self):
+        for detail in ({}, {"sentenceList": []}):
+            with self.subTest(detail=detail):
+                doc = self._multi_sentence_doc()
+                doc["textblocks"][0]["tuning"]["diffDetail"] = copy.deepcopy(detail)
+                project.apply_ops(doc, _FakeSession(), [{"op": "block_split", "block": 0}])
+                self.assertEqual(len(doc["textblocks"]), 2)
+                project.apply_ops(doc, _FakeSession(), [{"op": "block_merge", "block": 0}])
+                self.assertEqual(len(doc["textblocks"]), 1)
+                self.assertEqual(doc["textblocks"][0]["tuning"]["diffDetail"], detail)
+
+    def test_block_split_merge_keeps_newline_boundary(self):
+        doc = self._multi_sentence_doc()
+        doc["textblocks"][0]["text"] = "こんにちは\nさようなら"
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_split", "block": 0}])
+        self.assertEqual([b["text"] for b in doc["textblocks"]],
+                         ["こんにちは\n", "さようなら"])
+        project.apply_ops(doc, _FakeSession(), [{"op": "block_merge", "block": 0}])
+        self.assertEqual(doc["textblocks"][0]["text"], "こんにちは\nさようなら")
 
     def test_mixed_edit_and_block_remove_flushes_correct_block(self):
         doc = self._doc(["a", "b"])

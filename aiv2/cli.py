@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import uuid
 from pathlib import Path
 
 from . import Aiv2Error, __version__
@@ -42,15 +43,46 @@ def _abs(p: str | Path) -> str:
     return str(Path(p).resolve())
 
 
+def _path_key(p: str | Path) -> str:
+    return os.path.normcase(str(Path(p).resolve()))
+
+
+def _read_text_file(path: str | Path, what: str) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Aiv2Error("E_ARG", f"cannot read {what} '{path}': {exc}") from exc
+
+
+def _read_json_file(path: str | Path, what: str):
+    text = _read_text_file(path, what)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise Aiv2Error("E_ARG", f"{what} is not valid JSON: {exc}") from exc
+
+
+def _read_stdin_text() -> str:
+    """Read piped JSON as UTF-8 regardless of the Windows console code page."""
+    stream = sys.stdin
+    buf = getattr(stream, "buffer", None)
+    try:
+        if buf is not None:
+            return buf.read().decode("utf-8-sig")
+        return stream.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Aiv2Error("E_ARG", f"cannot read stdin as UTF-8: {exc}") from exc
+
+
 def _read_json_arg(value: str | None, file_value: str | None, what: str):
     if value is not None and file_value is not None:
         raise Aiv2Error("E_ARG", f"give either {what} directly or its file, not both")
     if value is None and file_value is None:
         raise Aiv2Error("E_ARG", f"missing {what}")
     if file_value is not None:
-        text = Path(file_value).read_text(encoding="utf-8-sig")
+        text = _read_text_file(file_value, what)
     else:
-        text = value if value != "-" else sys.stdin.read()
+        text = value if value != "-" else _read_stdin_text()
     try:
         return json.loads(text)
     except json.JSONDecodeError as exc:
@@ -59,6 +91,7 @@ def _read_json_arg(value: str | None, file_value: str | None, what: str):
 
 def _require_out_file(out: str, force: bool, source: str | None = None) -> Path:
     p = Path(out)
+    _check_windows_path_components(p, "--out")
     if source is not None:
         try:
             if p.resolve() == Path(source).resolve() and not force:
@@ -138,13 +171,11 @@ def _id_safe(s: str | None, index: int) -> str:
 
 def _block_wav_names(blocks: list[dict], ids: list | None = None) -> list[str]:
     names = []
-    seen: dict[str, int] = {}
     for i, b in enumerate(blocks):
         ident = ids[i] if ids is not None and i < len(ids) else None
         base = _id_safe(ident, i)
         # Always prefix the index so sorting is deterministic and collisions are impossible.
         name = f"{i:03d}_{base}.wav"
-        seen[name] = seen.get(name, 0) + 1
         names.append(name)
     return names
 
@@ -179,6 +210,52 @@ def _atomic_text(path: Path, text: str, encoding: str = "utf-8") -> None:
                 pass
 
 
+def _stage_path(final: Path) -> Path:
+    return final.with_name(f".{final.name}.aiv2-stage-{uuid.uuid4().hex}")
+
+
+def _install_outputs(pairs: list[tuple[Path, Path]]) -> None:
+    """Commit staged files together, restoring replaced outputs on failure."""
+    token = uuid.uuid4().hex
+    backups: list[tuple[Path, Path]] = []
+    installed: list[Path] = []
+
+    def rollback() -> None:
+        for final in reversed(installed):
+            try:
+                final.unlink()
+            except OSError:
+                pass
+        for backup, final in reversed(backups):
+            try:
+                if backup.exists():
+                    os.replace(backup, final)
+            except OSError:
+                pass
+
+    try:
+        for _, final in pairs:
+            if final.exists():
+                backup = final.with_name(f".{final.name}.aiv2-backup-{token}")
+                os.replace(final, backup)
+                backups.append((backup, final))
+        for src, final in pairs:
+            os.replace(src, final)
+            installed.append(final)
+    except OSError as exc:
+        rollback()
+        raise Aiv2Error("E_OUTPUT", f"cannot install outputs: {exc}") from exc
+    except BaseException:
+        rollback()
+        raise
+    else:
+        for backup, _ in backups:
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+
+
 def _srt_time(seconds: float) -> str:
     ms = int(round(max(0.0, seconds) * 1000.0))
     h, ms = divmod(ms, 3600000)
@@ -195,40 +272,6 @@ def _srt_cue_text(text: str) -> str:
     return "\n".join(lines) if lines else " "
 
 
-_SENT_TERMS = "。！？!?"
-_SENT_CLOSERS = "」』）)】》〉”’〕]"
-
-
-def _split_text_sentences(text: str) -> list[str]:
-    """Split the source text at sentence terminators, mirroring the engine's
-    punctuation-based segmentation.  Closing quotes after a terminator stay
-    with that sentence; terminators followed by ordinary text split there.
-    """
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    out: list[str] = []
-    buf: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        buf.append(ch)
-        i += 1
-        if ch in _SENT_TERMS:
-            while i < n and (text[i] in _SENT_TERMS or text[i] in _SENT_CLOSERS):
-                buf.append(text[i])
-                i += 1
-            while i < n and text[i] in " \t\u3000\n":
-                i += 1
-            seg = "".join(buf).strip()
-            if seg:
-                out.append(seg)
-            buf = []
-    tail = "".join(buf).strip()
-    if tail:
-        out.append(tail)
-    return out
-
-
 def _ensure_parent(path: Path) -> None:
     if path.parent:
         try:
@@ -237,20 +280,38 @@ def _ensure_parent(path: Path) -> None:
             raise Aiv2Error("E_OUTPUT", f"cannot create directory for {path}: {exc}") from exc
 
 
+def _check_out_dir(path: Path, what: str = "--out-dir") -> None:
+    _check_windows_path_components(path, what)
+    if path.exists() and not path.is_dir():
+        raise Aiv2Error("E_OUTPUT", f"{what} exists and is not a directory: {path}")
+
+
+def _ensure_out_dir(path: Path, what: str = "--out-dir") -> None:
+    _check_out_dir(path, what)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise Aiv2Error("E_OUTPUT", f"cannot create {what} {path}: {exc}") from exc
+
+
 def _check_windows_path_components(path: Path, what: str) -> None:
-    """Reject trailing-dot/space components that Windows aliases to another file name."""
+    """Reject trailing-dot/space and reserved device names that Windows aliases."""
+    reserved = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {
+        f"LPT{i}" for i in range(1, 10)}
     for part in re.split(r"[\\/]", str(path)):
         if part in ("", ".", ".."):
             continue
         if part.endswith(".") or part.endswith(" "):
             raise Aiv2Error("E_ARG", f"{what} path component must not end with a dot or space: {part!r}")
+        if part.split(".", 1)[0].rstrip(" ").upper() in reserved:
+            raise Aiv2Error("E_ARG", f"{what} path component is a reserved Windows device name: {part!r}")
 
 
 def _dict_file(args) -> Path:
     raw = getattr(args, "file", None)
     if raw:
         return Path(raw)
-    return dictionary.default_wdic_path()
+    return dictionary.default_dic_path(getattr(args, "kind", None) or "word")
 
 
 def _compile_word_dict(args) -> Path | None:
@@ -274,11 +335,36 @@ def _compile_word_dict(args) -> Path | None:
     return None
 
 
-def _language_override(args, block: dict, body: dict) -> str:
-    raw = getattr(args, "language", None)
-    if raw:
-        return project.check_language(raw, "E_ARG")
-    return project.block_language(block, body)
+def _compile_aux_dicts(args):
+    """Resolve configured phrase/symbol dictionaries for compiling commands."""
+    if getattr(args, "no_dict", False):
+        return None, None
+    out = []
+    for kind in ("phrase", "symbol"):
+        p = dictionary.default_dic_path(kind)
+        if p.is_file():
+            dic = dictionary.JsonDic.load(p, kind)
+            out.append(p if dic.entries else None)
+        else:
+            out.append(None)
+    return tuple(out)
+
+
+def _set_compile_dicts(sess, args, word_dict) -> None:
+    sess.set_word_dict(word_dict)
+    phrase, symbol = _compile_aux_dicts(args)
+    sess.set_phrase_dict(phrase)
+    sess.set_symbol_dict(symbol)
+
+
+def _json_entries(kind: str, entries: list[dict], *, validate: bool = False):
+    """Describe/validate JSON dictionary entries, opening the engine only if encrypted."""
+    need_session = any(dictionary.entry_needs_session(e) for e in entries)
+    fn = dictionary.validate_json_entry if validate else dictionary.describe_json_entry
+    if need_session:
+        with engine.EngineSession() as sess:
+            return [fn(kind, e, session=sess) for e in entries]
+    return [fn(kind, e) for e in entries]
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +427,13 @@ def _entry_dict(entry: dictionary.WordEntry) -> dict:
 
 def cmd_dict_list(args) -> dict:
     path = _dict_file(args)
+    kind = getattr(args, "kind", None) or "word"
+    if kind != "word":
+        dic = dictionary.JsonDic.load(path, kind)
+        described = _json_entries(kind, dic.entries)
+        entries = [{**d, "index": i} for i, d in enumerate(described, start=1)]
+        return {"ok": True, "file": _abs(path), "kind": kind, "count": len(entries),
+                "entries": entries}
     dic = dictionary.WordDic.load(path)
     entries = dic.entries()
     return {"ok": True, "file": _abs(path), "count": len(entries),
@@ -349,6 +442,12 @@ def cmd_dict_list(args) -> dict:
 
 def cmd_dict_check(args) -> dict:
     path = _dict_file(args)
+    kind = getattr(args, "kind", None) or "word"
+    if kind != "word":
+        dic = dictionary.JsonDic.load(path, kind)
+        entries = _json_entries(kind, dic.entries, validate=True)
+        return {"ok": True, "file": _abs(path), "kind": kind, "valid": True,
+                "count": len(entries)}
     dic = dictionary.WordDic.load(path)
     entries = dic.entries()
     return {"ok": True, "file": _abs(path), "valid": True, "count": len(entries)}
@@ -356,6 +455,33 @@ def cmd_dict_check(args) -> dict:
 
 def cmd_dict_add(args) -> dict:
     path = _dict_file(args)
+    kind = getattr(args, "kind", None) or "word"
+    if kind != "word":
+        with engine.EngineSession() as sess:
+            if kind == "symbol":
+                if args.keyword is None or args.ms is None:
+                    raise Aiv2Error("E_ARG", "symbol add needs --keyword and --ms")
+                entry = dictionary.make_symbol_entry(args.keyword, args.ms, session=sess)
+            else:
+                if not args.keyword or not args.replace_text or not args.voice:
+                    raise Aiv2Error("E_ARG", "phrase add needs --keyword, --replace-text and --voice")
+                chars = project.load_characters()
+                ch = project.resolve_voice(args.voice, chars)
+                d = ch["defaults"]
+                wrapper = sess.compile_text(
+                    args.replace_text, ch["voice"], args.language,
+                    volume=d["volume"], rate=d["speed"], pitch=d["pitch"],
+                    emphasis=d["emph"], styles=d.get("styles"))
+                entry = dictionary.make_phrase_entry(args.keyword, wrapper, session=sess)
+            described = dictionary.describe_json_entry(kind, entry, session=sess)
+            dic = dictionary.JsonDic.load(path, kind, create=True)
+            result = dic.add(entry, replace=args.replace, session=sess)
+            backup = dic.save()
+        return {"ok": True, "file": _abs(path), "kind": kind,
+                "action": result["action"], "index": result["index"] + 1,
+                "entry": described,
+                "count": len(dic.entries), "backup": _abs(backup) if backup else None,
+                "engine_load_supported": True}
     entry = dictionary.make_entry(
         pos=args.pos, surface=args.surface, priority=args.priority,
         reading=args.reading, accent=args.accent)
@@ -370,6 +496,17 @@ def cmd_dict_add(args) -> dict:
 
 def cmd_dict_remove(args) -> dict:
     path = _dict_file(args)
+    kind = getattr(args, "kind", None) or "word"
+    if kind != "word":
+        if not args.keyword:
+            raise Aiv2Error("E_ARG", f"{kind} remove needs --keyword")
+        dic = dictionary.JsonDic.load(path, kind)
+        removed = dic.remove(args.keyword)
+        described = _json_entries(kind, removed)
+        backup = dic.save()
+        return {"ok": True, "file": _abs(path), "kind": kind,
+                "removed": described,
+                "count": len(dic.entries), "backup": _abs(backup) if backup else None}
     dic = dictionary.WordDic.load(path)
     removed = dic.remove(args.surface, args.pos)
     backup = dic.save()
@@ -410,7 +547,7 @@ def cmd_new(args) -> dict:
     if args.text is not None and args.text_file is not None:
         raise Aiv2Error("E_ARG", "give either --text or --text-file, not both")
     if args.text_file is not None:
-        text = Path(args.text_file).read_text(encoding="utf-8-sig")
+        text = _read_text_file(args.text_file, "--text-file")
     elif args.text is not None:
         text = args.text
     else:
@@ -423,16 +560,17 @@ def cmd_new(args) -> dict:
         if not isinstance(styles, dict):
             raise Aiv2Error("E_ARG", "--styles must be a JSON object")
     out = _require_out_file(args.out, args.force)
+    if args.text_file is not None and _path_key(out) == _path_key(args.text_file):
+        raise Aiv2Error("E_ARG", "--out must not overwrite --text-file")
     word_dict = _compile_word_dict(args)
     with engine.EngineSession() as sess:
-        if word_dict:
-            sess.set_word_dict(word_dict)
+        _set_compile_dicts(sess, args, word_dict)
         block = project.build_block(sess, text=text, character=ch, volume=args.volume,
                                     speed=args.speed, pitch=args.pitch, emph=args.emph,
                                     styles=styles, language=args.language, encoding=args.encoding)
         doc = project.make_project([block])
-        project.save_project(doc, out)
         body = json.loads(block["imkana"])["body"] if args.encoding == "plain" else sess.decode_imkana(block["imkana"])
+        project.save_project(doc, out)
     return {"ok": True, "project": _abs(out), "block_count": 1, "voice": ch["name"],
             "text": text, "encoding": args.encoding,
             "language": project.block_language(block, body),
@@ -445,10 +583,11 @@ def cmd_edit(args) -> dict:
         raise Aiv2Error("E_ARG", "ops must be a JSON list")
     doc = project.load_project(args.project)
     out = _require_out_file(args.out, args.force, source=args.project)
+    if args.ops_file is not None and _path_key(out) == _path_key(args.ops_file):
+        raise Aiv2Error("E_ARG", "--out must not overwrite --ops-file")
     word_dict = _compile_word_dict(args)
     with engine.EngineSession() as sess:
-        if word_dict:
-            sess.set_word_dict(word_dict)
+        _set_compile_dicts(sess, args, word_dict)
         result = project.apply_ops(doc, sess, ops, encoding=args.encoding)
     project.save_project(doc, out)
     return {"ok": True, "project": _abs(out), "input": _abs(args.project),
@@ -462,29 +601,50 @@ def cmd_render(args) -> dict:
     wanted = _parse_block_list(args.blocks)
     if wanted is None:
         wanted = list(range(len(blocks)))
+    if not wanted:
+        raise Aiv2Error("E_ARG", "no blocks selected")
+    if len(set(wanted)) != len(wanted):
+        raise Aiv2Error("E_ARG", "--blocks lists a block more than once")
     for bi in wanted:
         if not (0 <= bi < len(blocks)):
             raise Aiv2Error("E_ARG", f"--blocks includes out-of-range block {bi}")
     outdir = Path(args.out_dir)
-    outdir.mkdir(parents=True, exist_ok=True)
+    _check_out_dir(outdir)
     names = []
     for bi in wanted:
         names.append(f"block_{bi:03d}.wav")
     targets = [outdir / n for n in names]
-    if not args.force:
-        for t in targets:
-            if t.exists():
-                raise Aiv2Error("E_OUTPUT", f"output exists: {t}; choose another --out-dir or add --force")
+    source_key = _path_key(args.project)
+    for t in targets:
+        if _path_key(t) == source_key:
+            raise Aiv2Error("E_ARG", "render output would overwrite the input project")
+        if t.exists() and t.is_dir():
+            raise Aiv2Error("E_OUTPUT", f"output target is a directory: {t}")
+        if t.exists() and not args.force:
+            raise Aiv2Error("E_OUTPUT", f"output exists: {t}; choose another --out-dir or add --force")
+    _ensure_out_dir(outdir)
     out_files = []
-    with engine.EngineSession() as sess:
-        for bi, target in zip(wanted, targets):
-            block = blocks[bi]
-            r, ch, _body = _synthesize_one(sess, block, chars, getattr(args, "language", None))
-            audio.write_wav(target, r["pcm"], r["sample_rate"])
-            out_files.append({"block": bi, "path": _abs(target), "bytes": r["bytes"],
-                              "duration_seconds": round(r["duration"], 4),
-                              "sample_rate": r["sample_rate"], "channels": 1,
-                              "sample_width": 2})
+    staged = []
+    try:
+        with engine.EngineSession() as sess:
+            for bi, target in zip(wanted, targets):
+                block = blocks[bi]
+                r, ch, _body = _synthesize_one(sess, block, chars, getattr(args, "language", None))
+                stage = _stage_path(target)
+                audio.write_wav(stage, r["pcm"], r["sample_rate"])
+                staged.append((stage, target))
+                out_files.append({"block": bi, "path": _abs(target), "bytes": r["bytes"],
+                                  "duration_seconds": round(r["duration"], 4),
+                                  "sample_rate": r["sample_rate"], "channels": 1,
+                                  "sample_width": 2})
+        _install_outputs(staged)
+    finally:
+        for stage, _ in staged:
+            if stage.exists():
+                try:
+                    stage.unlink()
+                except OSError:
+                    pass
     total = sum(f["duration_seconds"] for f in out_files)
     return {"ok": True, "project": _abs(args.project), "out_dir": _abs(outdir),
             "files": out_files, "total_duration_seconds": round(total, 4)}
@@ -555,9 +715,7 @@ def cmd_export(args) -> dict:
         raise Aiv2Error("E_ARG", "no blocks selected")
 
     outdir = Path(args.out_dir)
-    _check_windows_path_components(outdir, "--out-dir")
-    if outdir.exists() and not outdir.is_dir():
-        raise Aiv2Error("E_OUTPUT", f"--out-dir exists and is not a directory: {outdir}")
+    _check_out_dir(outdir)
     ext = audio.FORMATS[fmt]
     per_targets = ([outdir / f"block_{bi:03d}.{ext}" for bi in wanted]
                    if args.layout in ("files", "both") else [])
@@ -577,7 +735,10 @@ def cmd_export(args) -> dict:
         all_targets.append(srt_target)
     if report_target is not None:
         all_targets.append(report_target)
-    resolved = [t.resolve() for t in all_targets]
+    resolved = [_path_key(t) for t in all_targets]
+    source_key = _path_key(args.project)
+    if source_key in resolved:
+        raise Aiv2Error("E_ARG", "export outputs must not overwrite the input project")
     if len(set(resolved)) != len(resolved):
         raise Aiv2Error("E_ARG", "export output paths collide; change --merged-name / --report")
     for t in all_targets:
@@ -586,10 +747,7 @@ def cmd_export(args) -> dict:
             raise Aiv2Error("E_OUTPUT", f"output target is a directory: {t}")
         if t.exists() and not args.force:
             raise Aiv2Error("E_OUTPUT", f"output exists: {t}; choose another location or add --force")
-    try:
-        outdir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise Aiv2Error("E_OUTPUT", f"cannot create --out-dir {outdir}: {exc}") from exc
+    _ensure_out_dir(outdir)
     if report_target is not None:
         _ensure_parent(report_target)
 
@@ -634,7 +792,7 @@ def cmd_export(args) -> dict:
                     idx for idx, sent in enumerate(sentences)
                     if any(it.get("type") == "mora" for it in (sent.get("timeline") or []))
                 ]
-                texts = _split_text_sentences(blocks[bi].get("text", ""))
+                texts = project.split_text_sentences(blocks[bi].get("text", ""))
                 if len(texts) != len(nonempty):
                     raise Aiv2Error(
                         "E_SRT",
@@ -819,69 +977,98 @@ def cmd_export(args) -> dict:
 
 
 def cmd_batch(args) -> dict:
-    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8-sig"))
+    manifest = _read_json_file(args.manifest, "manifest")
     if not isinstance(manifest, dict) or not isinstance(manifest.get("blocks"), list):
         raise Aiv2Error("E_ARG", "manifest must be a JSON object with a blocks list")
     blocks_spec = manifest["blocks"]
     if not blocks_spec:
         raise Aiv2Error("E_ARG", "manifest has no blocks")
     out_dir_raw = args.out_dir if args.out_dir is not None else manifest.get("out_dir")
-    if not out_dir_raw:
+    if not isinstance(out_dir_raw, str) or not out_dir_raw.strip():
         raise Aiv2Error("E_ARG", "give --out-dir or set manifest.out_dir")
     outdir = Path(out_dir_raw)
     project_arg = manifest.get("project")
-    project_path = Path(project_arg) if project_arg else outdir / "project.aieprojx"
-    outdir.mkdir(parents=True, exist_ok=True)
-    project_path.parent.mkdir(parents=True, exist_ok=True)
+    if project_arg is not None and (not isinstance(project_arg, str) or not project_arg.strip()):
+        raise Aiv2Error("E_ARG", "manifest.project must be a non-empty string")
+    project_path = Path(project_arg) if project_arg is not None else outdir / "project.aieprojx"
+    _check_out_dir(outdir)
     ids = [b.get("id") if isinstance(b, dict) else None for b in blocks_spec]
     wav_names = _block_wav_names(blocks_spec, ids)
     wav_targets = [outdir / n for n in wav_names]
-    do_render = bool(manifest.get("render", True))
+    render_raw = manifest.get("render", True)
+    if not isinstance(render_raw, bool):
+        raise Aiv2Error("E_ARG", "manifest.render must be true or false")
+    do_render = render_raw
     if args.no_render:
         do_render = False
+    targets = [project_path] + (wav_targets if do_render else [])
+    manifest_key = _path_key(args.manifest)
+    keys = [_path_key(t) for t in targets]
+    if manifest_key in keys:
+        raise Aiv2Error("E_ARG", "batch outputs must not overwrite the manifest")
+    if len(set(keys)) != len(keys):
+        raise Aiv2Error("E_ARG", "batch output paths collide; change manifest.project or block ids")
+    for t in targets:
+        _check_windows_path_components(t, "output")
+        if t.exists() and t.is_dir():
+            raise Aiv2Error("E_OUTPUT", f"output target is a directory: {t}")
     if not args.force:
-        checks = [project_path] + (wav_targets if do_render else [])
-        for t in checks:
+        for t in targets:
             if t.exists():
                 raise Aiv2Error("E_OUTPUT", f"output exists: {t}; choose another --out-dir or add --force")
+    _ensure_out_dir(outdir)
+    _ensure_parent(project_path)
     language = project.check_language(manifest.get("language", "standard"), "E_ARG")
     word_dict = _compile_word_dict(args)
     chars = project.load_characters()
     built = []
     outputs = []
-    with engine.EngineSession() as sess:
-        if word_dict:
-            sess.set_word_dict(word_dict)
-        for i, spec in enumerate(blocks_spec):
-            if not isinstance(spec, dict):
-                raise Aiv2Error("E_ARG", f"manifest block {i} is not an object")
-            text = spec.get("text")
-            if not isinstance(text, str) or not text.strip():
-                raise Aiv2Error("E_ARG", f"manifest block {i} needs non-empty text")
-            if "voice" not in spec:
-                raise Aiv2Error("E_ARG", f"manifest block {i} needs voice")
-            ch = project.resolve_voice(str(spec["voice"]), chars)
-            block_language = project.check_language(spec.get("language", language), "E_ARG")
-            b = project.build_block(sess, text=text, character=ch,
-                                    volume=spec.get("volume"), speed=spec.get("speed"),
-                                    pitch=spec.get("pitch"), emph=spec.get("emph"),
-                                    styles=spec.get("styles"), language=block_language,
-                                    encoding=args.encoding)
-            built.append(b)
-            rec = {"block": i, "id": spec.get("id"), "voice": ch["name"], "text": text,
-                   "language": block_language}
-            if do_render:
-                body = json.loads(b["imkana"])["body"] if args.encoding == "plain" else sess.decode_imkana(b["imkana"])
-                params = project.slider_params(b, ch)
-                r = sess.synthesize_imkana(sess.make_wrapper(body, "plain"), ch["voice"],
-                                           language=block_language, volume=params["volume"],
-                                           rate=params["rate"], pitch=params["pitch"],
-                                           emphasis=params["emphasis"], styles=params["styles"])
-                audio.write_wav(wav_targets[i], r["pcm"], r["sample_rate"])
-                rec.update({"wav": _abs(wav_targets[i]), "duration_seconds": round(r["duration"], 4),
-                            "sample_rate": r["sample_rate"]})
-            outputs.append(rec)
-        project.save_project(project.make_project(built), project_path)
+    staged = []
+    try:
+        with engine.EngineSession() as sess:
+            _set_compile_dicts(sess, args, word_dict)
+            for i, spec in enumerate(blocks_spec):
+                if not isinstance(spec, dict):
+                    raise Aiv2Error("E_ARG", f"manifest block {i} is not an object")
+                text = spec.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    raise Aiv2Error("E_ARG", f"manifest block {i} needs non-empty text")
+                if "voice" not in spec:
+                    raise Aiv2Error("E_ARG", f"manifest block {i} needs voice")
+                ch = project.resolve_voice(str(spec["voice"]), chars)
+                block_language = project.check_language(spec.get("language", language), "E_ARG")
+                b = project.build_block(sess, text=text, character=ch,
+                                        volume=spec.get("volume"), speed=spec.get("speed"),
+                                        pitch=spec.get("pitch"), emph=spec.get("emph"),
+                                        styles=spec.get("styles"), language=block_language,
+                                        encoding=args.encoding)
+                built.append(b)
+                rec = {"block": i, "id": spec.get("id"), "voice": ch["name"], "text": text,
+                       "language": block_language}
+                if do_render:
+                    body = json.loads(b["imkana"])["body"] if args.encoding == "plain" else sess.decode_imkana(b["imkana"])
+                    params = project.slider_params(b, ch)
+                    r = sess.synthesize_imkana(sess.make_wrapper(body, "plain"), ch["voice"],
+                                               language=block_language, volume=params["volume"],
+                                               rate=params["rate"], pitch=params["pitch"],
+                                               emphasis=params["emphasis"], styles=params["styles"])
+                    stage = _stage_path(wav_targets[i])
+                    audio.write_wav(stage, r["pcm"], r["sample_rate"])
+                    staged.append((stage, wav_targets[i]))
+                    rec.update({"wav": _abs(wav_targets[i]), "duration_seconds": round(r["duration"], 4),
+                                "sample_rate": r["sample_rate"]})
+                outputs.append(rec)
+        stage_project = _stage_path(project_path)
+        project.save_project(project.make_project(built), stage_project)
+        staged.append((stage_project, project_path))
+        _install_outputs(staged)
+    finally:
+        for stage, _ in staged:
+            if stage.exists():
+                try:
+                    stage.unlink()
+                except OSError:
+                    pass
     return {"ok": True, "project": _abs(project_path), "out_dir": _abs(outdir),
             "block_count": len(built), "rendered": do_render, "blocks": outputs}
 
@@ -901,7 +1088,7 @@ def _add_dict_flags(p: argparse.ArgumentParser) -> None:
     g = p.add_mutually_exclusive_group()
     g.add_argument("--dict", metavar="PATH",
                    help="编译时加载该单词词典（wdic）；默认加载编辑器配置的 user.wdic")
-    g.add_argument("--no-dict", action="store_true", help="编译时不加载单词词典")
+    g.add_argument("--no-dict", action="store_true", help="编译时不加载单词、短语和记号词典")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1008,32 +1195,42 @@ def build_parser() -> argparse.ArgumentParser:
     _add_json_flag(sp)
     sp.set_defaults(func=cmd_export)
 
-    sp = sub.add_parser("dict", help="查看和编辑编辑器单词词典（user.wdic）")
+    sp = sub.add_parser("dict", help="查看和编辑编辑器用户词典（wdic/pdic/sdic）")
     dsub = sp.add_subparsers(dest="dict_command", required=True)
 
     dp = dsub.add_parser("list", help="列出单词条目")
     dp.add_argument("--file")
+    dp.add_argument("--kind", choices=("word", "phrase", "symbol"), default="word")
     _add_json_flag(dp)
     dp.set_defaults(func=cmd_dict_list)
 
     dp = dsub.add_parser("check", help="校验词典文件格式")
     dp.add_argument("--file")
+    dp.add_argument("--kind", choices=("word", "phrase", "symbol"), default="word")
     _add_json_flag(dp)
     dp.set_defaults(func=cmd_dict_check)
 
     dp = dsub.add_parser("add", help="增加或替换一个单词条目（写入前自动备份）")
-    dp.add_argument("--surface", required=True, help="見出し")
-    dp.add_argument("--reading", required=True, help="全角片假名读音")
-    dp.add_argument("--pos", required=True, help="品詞，如 名詞-一般")
-    dp.add_argument("--priority", required=True, type=int, help="優先度，>=1，数字越小越优先")
-    dp.add_argument("--accent", required=True, help="アクセント指定，如 1-5:*")
+    dp.add_argument("--kind", choices=("word", "phrase", "symbol"), default="word")
+    dp.add_argument("--surface", help="单词見出し")
+    dp.add_argument("--reading", help="全角片假名读音")
+    dp.add_argument("--pos", help="品詞，如 名詞-一般")
+    dp.add_argument("--priority", type=int, help="優先度，>=1，数字越小越优先")
+    dp.add_argument("--accent", help="アクセント指定，如 1-5:*")
+    dp.add_argument("--keyword", help="短语或记号見出し")
+    dp.add_argument("--replace-text", help="短语替换文本（编译成 imkana）")
+    dp.add_argument("--voice", help="短语条目的声明声线")
+    dp.add_argument("--language", choices=("standard", "kansai"), default="standard")
+    dp.add_argument("--ms", type=int, help="记号停顿毫秒数（1..120000）")
     dp.add_argument("--file")
     dp.add_argument("--replace", action="store_true", help="同见出し同品詞已存在时替换")
     _add_json_flag(dp)
     dp.set_defaults(func=cmd_dict_add)
 
     dp = dsub.add_parser("remove", help="删除一个单词条目（写入前自动备份）")
-    dp.add_argument("--surface", required=True, help="見出し")
+    dp.add_argument("--kind", choices=("word", "phrase", "symbol"), default="word")
+    dp.add_argument("--surface", help="单词見出し")
+    dp.add_argument("--keyword", help="短语或记号見出し")
     dp.add_argument("--pos", help="品詞；同名条目多于一个时必须给")
     dp.add_argument("--file")
     _add_json_flag(dp)

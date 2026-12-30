@@ -34,6 +34,36 @@ ENDING_NAMES = {code: name for name, code in ENDING_CODES.items()}
 # editor sample (and the engine's enum) uses D=devoice, V=not devoiced, auto.
 DEVOICE_CODES = {"auto": "auto", "voiced": "V", "unvoiced": "D"}
 KANA_RE = re.compile(r"^[\u30a0-\u30ff]+$")
+BOUND_RE = re.compile(r"^[|/$][0-2]$")
+_SENT_TERMS = "。！？!?｡\n"
+_SENT_CLOSERS = "」』）)】》〉”’〕]"
+
+
+def split_text_sentences(text: str) -> list[str]:
+    """Split text at sentence terminators, keeping trailing closing quotes."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    out: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        buf.append(ch)
+        i += 1
+        if ch in _SENT_TERMS:
+            while i < n and (text[i] in _SENT_TERMS or text[i] in _SENT_CLOSERS):
+                buf.append(text[i])
+                i += 1
+            while i < n and text[i] in " \t\u3000\n":
+                i += 1
+            seg = "".join(buf).strip()
+            if seg:
+                out.append(seg)
+            buf = []
+    tail = "".join(buf).strip()
+    if tail:
+        out.append(tail)
+    return out
 
 
 def check_language(value, code: str = "E_ARG") -> str:
@@ -65,7 +95,7 @@ def _tag_kind(tag) -> str | None:
     """Return VOLUME/RATE/PITCH/EMPH/STYLE/SILENCE for a control tag."""
     if not isinstance(tag, str):
         return None
-    m = re.match(r"\s*\(\s*([A-Za-z_]+)", tag)
+    m = re.match(r"\s*\(?\s*([A-Za-z_]+)", tag)
     return m.group(1).upper() if m else None
 
 
@@ -86,9 +116,29 @@ def _param_tag(kind: str, value) -> str:
     return f"({kind} {units[kind]}={float(value)})"
 
 
+def _controls_list(sent: dict) -> list:
+    controls = sent.get("controls")
+    if controls is None:
+        controls = []
+        sent["controls"] = controls
+    elif not isinstance(controls, list):
+        raise Aiv2Error("E_OP", "sentence controls must be a list")
+    return controls
+
+
+def _tags_list(entry: dict) -> list:
+    tags = entry.get("tags")
+    if tags is None:
+        tags = []
+        entry["tags"] = tags
+    elif not isinstance(tags, list):
+        raise Aiv2Error("E_OP", "control tags must be a list")
+    return tags
+
+
 def _upsert_control_tag(sent: dict, position: int, tag: str) -> None:
     """Set (or add) one kind of tag in the sentence's controls at position."""
-    controls = sent.setdefault("controls", [])
+    controls = _controls_list(sent)
     entry = None
     for c in controls:
         if int(c.get("position", -1)) == position:
@@ -98,7 +148,7 @@ def _upsert_control_tag(sent: dict, position: int, tag: str) -> None:
         entry = {"position": position, "tags": []}
         controls.append(entry)
         controls.sort(key=lambda c: int(c.get("position", 0)))
-    tags = entry.setdefault("tags", [])
+    tags = _tags_list(entry)
     kind = _tag_kind(tag)
     for i, old in enumerate(tags):
         if _tag_kind(old) == kind:
@@ -253,21 +303,33 @@ def load_characters() -> list[dict]:
         raw = json.loads(CHARACTERS_FILE.read_text(encoding="utf-8-sig"))
     except FileNotFoundError as exc:
         raise Aiv2Error("E_CHARACTERS", f"characters file not found: {CHARACTERS_FILE}") from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise Aiv2Error("E_CHARACTERS", f"cannot read characters file {CHARACTERS_FILE}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise Aiv2Error("E_CHARACTERS", "characters file must contain a JSON object")
+    entries = raw.get("characters") or []
+    if not isinstance(entries, list):
+        raise Aiv2Error("E_CHARACTERS", "characters must be a list")
     out = []
-    for c in raw.get("characters", []) or []:
+    for c in entries:
+        if not isinstance(c, dict):
+            continue
         voice = c.get("voice")
         name = c.get("name")
         if not (isinstance(voice, str) and isinstance(name, str)):
             continue
-        tuning = c.get("tuning") or {}
-        defaults = {k: float(tuning.get(k, 1.0)) for k in PARAM_KEYS}
-        defaults["speed"] = float(tuning.get("speed", defaults["speed"]))
-        styles = {}
-        for st in tuning.get("styles", []) or []:
-            sid = st.get("id")
-            if isinstance(sid, str):
-                styles[sid] = float(st.get("value", 0.0))
-        defaults["styles"] = styles
+        try:
+            tuning = c.get("tuning") or {}
+            defaults = {k: float(tuning.get(k, 1.0)) for k in PARAM_KEYS}
+            defaults["speed"] = float(tuning.get("speed", defaults["speed"]))
+            styles = {}
+            for st in tuning.get("styles", []) or []:
+                sid = st.get("id")
+                if isinstance(sid, str):
+                    styles[sid] = float(st.get("value", 0.0))
+            defaults["styles"] = styles
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise Aiv2Error("E_CHARACTERS", f"invalid character entry {name!r}: {exc}") from exc
         alias = None
         if voice.lower().startswith("kotonoha"):
             alias = voice[8:].split("_", 1)[0].lower()
@@ -330,6 +392,8 @@ def load_project(path: str | Path) -> dict:
         doc = json.loads(p.read_text(encoding="utf-8-sig"))
     except FileNotFoundError as exc:
         raise Aiv2Error("E_PROJECT_NOT_FOUND", f"project not found: {p}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Aiv2Error("E_PROJECT", f"cannot read project {p}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise Aiv2Error("E_PROJECT", f"not a JSON project: {p}: {exc}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("textblocks"), list):
@@ -392,13 +456,22 @@ def diff_detail_from_body(body: dict) -> dict:
     return {"sentenceList": sentence_list}
 
 
+def _param_number(value, name: str) -> float:
+    if isinstance(value, bool):
+        raise Aiv2Error("E_PARAM", f"{name} must be a number")
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise Aiv2Error("E_PARAM", f"{name} must be a number") from exc
+
+
 def _resolved_params(character: dict, volume=None, speed=None, pitch=None, emph=None, styles=None) -> dict:
     d = character["defaults"]
     out = {
-        "volume": d["volume"] if volume is None else float(volume),
-        "speed": d["speed"] if speed is None else float(speed),
-        "pitch": d["pitch"] if pitch is None else float(pitch),
-        "emph": d["emph"] if emph is None else float(emph),
+        "volume": d["volume"] if volume is None else _param_number(volume, "volume"),
+        "speed": d["speed"] if speed is None else _param_number(speed, "speed"),
+        "pitch": d["pitch"] if pitch is None else _param_number(pitch, "pitch"),
+        "emph": d["emph"] if emph is None else _param_number(emph, "emph"),
     }
     for k in PARAM_KEYS:
         if not math.isfinite(out[k]) or not (-1000.0 < out[k] < 1000.0):
@@ -410,10 +483,7 @@ def _resolved_params(character: dict, volume=None, speed=None, pitch=None, emph=
         for sid, v in styles.items():
             if sid not in st:
                 raise Aiv2Error("E_PARAM", f"unknown style id {sid!r}; known: {list(st)}")
-            try:
-                v = float(v)
-            except (TypeError, ValueError) as exc:
-                raise Aiv2Error("E_PARAM", f"style {sid} must be a number") from exc
+            v = _param_number(v, f"style {sid}")
             if not math.isfinite(v):
                 raise Aiv2Error("E_PARAM", f"style {sid} must be finite")
             if not (0.0 <= v <= 1.0):
@@ -549,7 +619,7 @@ def summarize_body(body: dict, text: str = "") -> dict:
             "end_pause_ms": _silence_ms_at(sent, end_pos) if end_pos is not None else None,
             "timeline": pretty_tl,
             "accents": pretty_acc,
-            "controls": copy.deepcopy(sent.get("controls", [])),
+            "controls": copy.deepcopy(sent.get("controls") or []),
         })
     return {"sentences": out_sentences}
 
@@ -575,14 +645,29 @@ def _pick_i(v, name: str) -> int:
     return _as_int(v, name)
 
 
+def _pause_msec(value) -> int:
+    """Validate an explicit pause length without silently truncating a float."""
+    if isinstance(value, bool):
+        raise Aiv2Error("E_OP", "pause ms must be an integer")
+    if isinstance(value, int):
+        ms = value
+    elif isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
+        ms = int(value.strip())
+    else:
+        raise Aiv2Error("E_OP", "pause ms must be an integer")
+    if not (80 <= ms <= 120000):
+        raise Aiv2Error("E_OP", "pause ms must be 80..120000 (the editor's dialog range)")
+    return ms
+
+
 def _remove_silence_at(sent: dict, boundary: int) -> bool:
     removed = False
-    controls = sent.setdefault("controls", [])
+    controls = _controls_list(sent)
     kept = []
     for c in controls:
         if c.get("position") == boundary:
             tags = c.get("tags", []) or []
-            new = [t for t in tags if not (isinstance(t, str) and t.strip().startswith("(SILENCE") and "msec=" in t)]
+            new = [t for t in tags if _tag_kind(t) != "SILENCE"]
             if len(new) != len(tags):
                 removed = True
                 c["tags"] = new
@@ -594,24 +679,13 @@ def _remove_silence_at(sent: dict, boundary: int) -> bool:
 
 
 def _add_silence_at(sent: dict, boundary: int, ms: int) -> None:
-    controls = sent.setdefault("controls", [])
+    controls = _controls_list(sent)
     for c in controls:
         if c.get("position") == boundary:
-            c.setdefault("tags", []).append(f"(SILENCE msec={ms})")
+            _tags_list(c).append(f"(SILENCE msec={ms})")
             return
     controls.append({"position": boundary, "tags": [f"(SILENCE msec={ms})"]})
     controls.sort(key=lambda c: int(c.get("position", 0)))
-
-
-def _shift_indexes(sent: dict, boundary: int, delta: int, *, begin_ge: bool, ctrl_gt: bool) -> None:
-    for a in sent.get("accents", []) or []:
-        b = int(a.get("begin", 0))
-        if (b >= boundary) if begin_ge else (b > boundary):
-            a["begin"] = b + delta
-    for c in sent.get("controls", []) or []:
-        p = int(c.get("position", 0))
-        if (p >= boundary) if ctrl_gt else (p > boundary):
-            c["position"] = p + delta
 
 
 def _set_pause(sent: dict, before: int, kind: str, ms: int | None) -> str:
@@ -647,12 +721,7 @@ def _set_pause(sent: dict, before: int, kind: str, ms: int | None) -> str:
     if kind == "any":
         if ms is None:
             raise Aiv2Error("E_OP", "pause kind 'any' requires ms")
-        try:
-            ms = int(ms)
-        except (TypeError, ValueError) as exc:
-            raise Aiv2Error("E_OP", "pause ms must be an integer") from exc
-        if not (80 <= ms <= 120000):
-            raise Aiv2Error("E_OP", "pause ms must be 80..120000 (the editor's dialog range)")
+        ms = _pause_msec(ms)
         _add_silence_at(sent, boundary, ms)
         prev["bound"] = "$2"
         return boundary
@@ -675,21 +744,84 @@ def _op_accent(body: dict, op: dict) -> dict:
     si = _pick_i(op.get("sentence", 0), "sentence")
     ai = _pick_i(op.get("accent"), "accent")
     sent = _sent(body, si)
-    accents = sent.get("accents", []) or []
-    if not (0 <= ai < len(accents)):
-        raise Aiv2Error("E_OP", f"accent index {ai} out of range (0..{len(accents) - 1})")
+    accents, moras = _accent_span(sent, ai)
     if "up" not in op and "accentUp" not in op:
         raise Aiv2Error("E_OP", "accent op needs 'up' (new accentUp value)")
     new_up = _pick_i(op.get("up", op.get("accentUp")), "up")
     acc = accents[ai]
-    begin = int(acc.get("begin", 0))
-    end = int(accents[ai + 1].get("begin", len(sent.get("timeline", [])))) if ai + 1 < len(accents) else len(sent.get("timeline", []))
-    moras = sum(1 for it in sent.get("timeline", [])[begin:end] if it.get("type") == "mora")
     if not (0 <= new_up <= moras):
         raise Aiv2Error("E_OP", f"up must be 0..{moras} for this accent phrase")
     old = acc.get("accentUp")
+    old_down = acc.get("accentDown", 0)
+    down = int(old_down or 0)
+    if new_up == 0:
+        down = 0
+    elif down != 0 and new_up > down:
+        raise Aiv2Error("E_OP", "up must not exceed accentDown (0 means no downstep)")
     acc["accentUp"] = new_up
-    return {"type": "accent", "sentence": si, "accent": ai, "accentUp": [old, new_up]}
+    acc["accentDown"] = down
+    out = {"type": "accent", "sentence": si, "accent": ai, "accentUp": [old, new_up]}
+    if down != int(old_down or 0):
+        out["accentDown"] = [old_down, down]
+    return out
+
+
+def _accent_span(sent: dict, ai: int) -> tuple[list, int]:
+    """Return this accent phrase's mora count, validating its index."""
+    accents = sent.get("accents") or []
+    if not (0 <= ai < len(accents)):
+        raise Aiv2Error("E_OP", f"accent index {ai} out of range (0..{len(accents) - 1})")
+    timeline = sent.get("timeline") or []
+    begin = int(accents[ai].get("begin", 0))
+    end = (int(accents[ai + 1].get("begin", len(timeline)))
+           if ai + 1 < len(accents) else len(timeline))
+    moras = sum(1 for it in timeline[begin:end] if it.get("type") == "mora")
+    return accents, moras
+
+
+def _op_accent_down(body: dict, op: dict) -> dict:
+    """Set accentDown (1-based index of the last high-pitch mora)."""
+    si = _pick_i(op.get("sentence", 0), "sentence")
+    ai = _pick_i(op.get("accent"), "accent")
+    if "down" not in op and "accentDown" not in op:
+        raise Aiv2Error("E_OP", "accent_down op needs 'down' (new accentDown value)")
+    new_down = _pick_i(op.get("down", op.get("accentDown")), "down")
+    sent = _sent(body, si)
+    accents, moras = _accent_span(sent, ai)
+    acc = accents[ai]
+    up = int(acc.get("accentUp", 0))
+    if not (0 <= new_down <= moras):
+        raise Aiv2Error("E_OP", f"down must be 0..{moras} for this accent phrase")
+    if up == 0 and new_down != 0:
+        raise Aiv2Error("E_OP", "down must be 0 when accentUp is 0")
+    if new_down != 0 and up > new_down:
+        raise Aiv2Error("E_OP", "down must be 0 or >= accentUp")
+    old = acc.get("accentDown")
+    acc["accentDown"] = new_down
+    return {"type": "accent_down", "sentence": si, "accent": ai,
+            "accentDown": [old, new_down]}
+
+
+def _op_bound(body: dict, op: dict) -> dict:
+    """Edit one accent phrase's raw bound marker without touching timeline/controls.
+
+    Useful for restore/testing; normal pause changes should use the pause op,
+    which keeps the token and SILENCE controls consistent with bound.
+    """
+    si = _pick_i(op.get("sentence", 0), "sentence")
+    ai = _pick_i(op.get("accent"), "accent")
+    if "value" not in op and "bound" not in op:
+        raise Aiv2Error("E_OP", "bound op needs 'value' (or 'bound')")
+    value = op.get("value", op.get("bound"))
+    if not isinstance(value, str) or not BOUND_RE.match(value):
+        raise Aiv2Error("E_OP", "bound must be |, / or $ followed by 0, 1 or 2")
+    sent = _sent(body, si)
+    accents, _ = _accent_span(sent, ai)
+    acc = accents[ai]
+    old = acc.get("bound")
+    acc["bound"] = value
+    return {"type": "bound", "sentence": si, "accent": ai,
+            "bound": [old, value], "raw_only": True}
 
 
 def _op_pause(body: dict, op: dict) -> dict:
@@ -737,14 +869,7 @@ def _op_edge_pause(body: dict, op: dict, si: int) -> dict:
         raw_ms = op.get("ms")
         if raw_ms is None:
             raise Aiv2Error("E_OP", "pause kind 'any' requires ms")
-        if isinstance(raw_ms, bool):
-            raise Aiv2Error("E_OP", "pause ms must be an integer")
-        try:
-            ms = int(raw_ms)
-        except (TypeError, ValueError) as exc:
-            raise Aiv2Error("E_OP", "pause ms must be an integer") from exc
-        if not (80 <= ms <= 120000):
-            raise Aiv2Error("E_OP", "pause ms must be 80..120000 (the editor's dialog range)")
+        ms = _pause_msec(raw_ms)
     _remove_silence_at(sent, position)
     out = {"type": "pause", "sentence": si, "at": at, "kind": kind, "position": position}
     if kind == "any":
@@ -825,16 +950,25 @@ def _op_accent_split(body: dict, op: dict) -> dict:
     if first_moras <= 0:
         raise Aiv2Error("E_OP", "split would leave the first accent phrase empty")
     old_up = int(accents[ai].get("accentUp", 0))
-    clamped = old_up > first_moras
-    if clamped:
-        accents[ai]["accentUp"] = first_moras
+    old_down = int(accents[ai].get("accentDown", 0) or 0)
+    new_up = min(old_up, first_moras)
+    if new_up == 0:
+        new_down = 0
+    elif old_down:
+        new_down = min(old_down, first_moras)
+    else:
+        new_down = 0
+    clamped_up = new_up != old_up
+    clamped_down = new_down != old_down
+    accents[ai]["accentUp"] = new_up
+    accents[ai]["accentDown"] = new_down
     old_bound = accents[ai].get("bound", "|0")
     new_acc = {"begin": at, "accentUp": 0, "accentDown": 0, "bound": old_bound}
     accents[ai]["bound"] = "|0"
     accents.insert(ai + 1, new_acc)
     return {"type": "accent_split", "sentence": si, "accent": ai, "at": at,
-            "clamped_up": clamped, "new_accent": ai + 1,
-            "accentUp": [old_up, accents[ai].get("accentUp")]}
+            "clamped_up": clamped_up, "clamped_down": clamped_down, "new_accent": ai + 1,
+            "accentUp": [old_up, new_up], "accentDown": [old_down, new_down]}
 
 
 def _op_accent_merge(body: dict, op: dict) -> dict:
@@ -1021,20 +1155,16 @@ def _op_phrase_param(block: dict, body: dict, op: dict, character: dict | None =
     restores = []
     if next_si is not None:
         nsent = body["sentences"][next_si]
-        # If the next phrase already has an explicit value, its own setting is
-        # the intended starting point and must not be overwritten.
-        if next_si == si:
-            explicit = {_tag_kind(t) for t in
-                        next((c.get("tags") or [] for c in nsent.get("controls") or []
-                              if int(c.get("position", -1)) == next_pos), [])}
-        else:
-            # At a sentence boundary the state carries over from the previous
-            # sentence. If the next sentence already sets this kind anywhere up
-            # to its first accent phrase, that setting owns the boundary.
-            explicit = set()
-            for c in nsent.get("controls") or []:
-                if int(c.get("position", 0)) <= next_pos:
-                    explicit.update(_tag_kind(t) for t in c.get("tags") or [])
+        # Controls are stateful across positions and sentences. Any explicit
+        # tag between this phrase and the next accent phrase already owns the
+        # state there, even in a sentence without accents; do not overwrite it.
+        explicit = set()
+        for j in range(si, next_si + 1):
+            for c in body["sentences"][j].get("controls") or []:
+                pos = int(c.get("position", 0))
+                if (j, pos) <= (si, target_pos) or (j, pos) > (next_si, next_pos):
+                    continue
+                explicit.update(_tag_kind(t) for t in c.get("tags") or [])
         for kind, prev_tag in previous.items():
             if kind in explicit or prev_tag is None:
                 continue
@@ -1044,19 +1174,6 @@ def _op_phrase_param(block: dict, body: dict, op: dict, character: dict | None =
     return {"type": "phrase_param", "sentence": si, "accent": ai,
             "position": target_pos, "changed": new_values,
             "restored_at": restores}
-
-
-def _recompile_block(session, *, text: str, character: dict,
-                     params: dict, language: str = "standard",
-                     encoding: str = "plain") -> dict:
-    """Compile a fresh textblock from text/character/params (used by text & voice ops)."""
-    built = build_block(
-        session, text=text, character=character,
-        volume=params.get("volume"), speed=params.get("speed"),
-        pitch=params.get("pitch"), emph=params.get("emph"),
-        styles=params.get("styles"), language=language, encoding=encoding,
-    )
-    return built
 
 
 def _existing_block_params(block: dict) -> dict:
@@ -1095,6 +1212,165 @@ def _replace_block_content(block: dict, built: dict, *, keep_text_meta: bool = F
                 block.setdefault("tuning", {})[k] = v
 
 
+def _nonempty_sentence_indices(body: dict) -> list[int]:
+    return [i for i, sent in enumerate(body.get("sentences") or [])
+            if any(it.get("type") == "mora" for it in (sent.get("timeline") or []))]
+
+
+def _slice_sentence_tuning(tuning: dict | None, all_count: int,
+                           nonempty: list[int], idx: int, rank: int) -> dict:
+    out = copy.deepcopy(tuning or {})
+    dd = out.get("diffDetail")
+    if dd is None:
+        return out
+    if not isinstance(dd, dict):
+        raise Aiv2Error("E_OP", "tuning.diffDetail must be an object")
+    sentences = dd.get("sentenceList")
+    if sentences is None or sentences == []:
+        return out
+    if not isinstance(sentences, list):
+        raise Aiv2Error("E_OP", "tuning.diffDetail.sentenceList must be a list")
+    if len(sentences) == all_count:
+        item = sentences[idx]
+    elif len(sentences) == len(nonempty):
+        item = sentences[rank]
+    else:
+        raise Aiv2Error("E_OP", "tuning.diffDetail.sentenceList does not match sentence count")
+    dd["sentenceList"] = [copy.deepcopy(item)]
+    return out
+
+
+def _encode_block_body(session, wrapper: dict, body: dict, encoding: str = "keep") -> dict:
+    header = wrapper.get("header") or {
+        "contentType": "imkana", "version": [1, 0, 0], "encryption": "plain"}
+    if encoding == "keep":
+        enc = header.get("encryption", "plain")
+    elif encoding in ("plain", "basic"):
+        enc = encoding
+    else:
+        raise Aiv2Error("E_PARAM", "encoding must be keep, plain or basic")
+    return session.make_wrapper(body, enc, header)
+
+
+def split_block_by_sentence(block: dict, session, wrapper: dict | None = None,
+                            body: dict | None = None, *, encoding: str = "keep") -> list[dict]:
+    """Split one text block into one block per non-empty imkana sentence."""
+    if wrapper is None:
+        wrapper = project_imkana_wrapper(block)
+    if wrapper is None:
+        raise Aiv2Error("E_IMKANA", "block has no imkana; open it in the Editor once first")
+    if body is None:
+        body = session.decode_imkana(wrapper)
+    sentences = body.get("sentences") or []
+    nonempty = _nonempty_sentence_indices(body)
+    texts = split_text_sentences(block.get("text", ""))
+    if len(texts) != len(nonempty):
+        raise Aiv2Error(
+            "E_OP", f"block text has {len(texts)} sentence(s) but imkana has "
+                     f"{len(nonempty)} non-empty sentence(s)")
+    if len(texts) < 2:
+        raise Aiv2Error("E_OP", "block has only one sentence; nothing to split")
+    # A newline-only boundary disappears from stripped segments. Keep one on
+    # the preceding segment so the split blocks can be merged back together.
+    texts = list(texts)
+    for i in range(len(texts) - 1):
+        if split_text_sentences(texts[i] + texts[i + 1]) != [texts[i], texts[i + 1]]:
+            texts[i] += "\n"
+    language = block_language(block, body)
+    base = copy.deepcopy(block)
+    out = []
+    for rank, idx in enumerate(nonempty):
+        one_body = {k: copy.deepcopy(v) for k, v in body.items() if k != "sentences"}
+        one_body["sentences"] = [copy.deepcopy(sentences[idx])]
+        new_block = copy.deepcopy(base)
+        new_block["text"] = texts[rank]
+        new_block["language"] = language
+        new_block["tuning"] = _slice_sentence_tuning(
+            block.get("tuning"), len(sentences), nonempty, idx, rank)
+        store_imkana(new_block, _encode_block_body(session, wrapper, one_body, encoding))
+        out.append(new_block)
+    return out
+
+
+def _merge_block_tuning(t1: dict | None, t2: dict | None) -> dict:
+    a = t1 or {}
+    b = t2 or {}
+    base_a = {k: v for k, v in a.items() if k != "diffDetail"}
+    base_b = {k: v for k, v in b.items() if k != "diffDetail"}
+    if base_a != base_b:
+        raise Aiv2Error("E_OP", "cannot merge blocks with different tuning sliders")
+    out = copy.deepcopy(a)
+    dd1, dd2 = a.get("diffDetail"), b.get("diffDetail")
+    if dd1 is None and dd2 is None:
+        return out
+
+    def detail_list(dd, side: int):
+        if dd is None:
+            return None
+        if not isinstance(dd, dict):
+            raise Aiv2Error("E_OP", f"block {side} diffDetail is not an object")
+        sentences = dd.get("sentenceList")
+        if sentences is None or sentences == []:
+            return None
+        if not isinstance(sentences, list):
+            raise Aiv2Error("E_OP", f"block {side} diffDetail.sentenceList is not a list")
+        return sentences
+
+    s1, s2 = detail_list(dd1, 1), detail_list(dd2, 2)
+    if s1 is None and s2 is None:
+        if dd1 is not None:
+            out["diffDetail"] = copy.deepcopy(dd1)
+        elif dd2 is not None:
+            out["diffDetail"] = copy.deepcopy(dd2)
+        return out
+    if s1 is None or s2 is None:
+        raise Aiv2Error("E_OP", "cannot merge: only one block has diffDetail")
+    new_dd = copy.deepcopy(dd1)
+    new_dd["sentenceList"] = copy.deepcopy(s1) + copy.deepcopy(s2)
+    out["diffDetail"] = new_dd
+    return out
+
+
+def merge_adjacent_blocks(block1: dict, block2: dict, session, *, encoding: str = "keep") -> dict:
+    """Merge adjacent blocks when voice, language and slider/tuning scope match."""
+    w1, w2 = project_imkana_wrapper(block1), project_imkana_wrapper(block2)
+    if w1 is None or w2 is None:
+        raise Aiv2Error("E_IMKANA", "both blocks need imkana to merge")
+    b1, b2 = session.decode_imkana(w1), session.decode_imkana(w2)
+    lang1, lang2 = block_language(block1, b1), block_language(block2, b2)
+    if lang1 != lang2:
+        raise Aiv2Error("E_OP", "cannot merge blocks with different languages")
+    for key in sorted((set(block1) | set(block2)) - {"text", "imkana", "tuning", "language"}):
+        if block1.get(key) != block2.get(key):
+            raise Aiv2Error("E_OP", f"cannot merge blocks with different {key}")
+    sentences1, sentences2 = b1.get("sentences") or [], b2.get("sentences") or []
+    n1, n2 = len(sentences1), len(sentences2)
+    dd1 = ((block1.get("tuning") or {}).get("diffDetail") or {}).get("sentenceList")
+    dd2 = ((block2.get("tuning") or {}).get("diffDetail") or {}).get("sentenceList")
+    if isinstance(dd1, list) and dd1 and len(dd1) != n1:
+        raise Aiv2Error("E_OP", "block 1 diffDetail.sentenceList does not match sentence count")
+    if isinstance(dd2, list) and dd2 and len(dd2) != n2:
+        raise Aiv2Error("E_OP", "block 2 diffDetail.sentenceList does not match sentence count")
+    t1, t2 = block1.get("text", ""), block2.get("text", "")
+    parts1, parts2 = split_text_sentences(t1), split_text_sentences(t2)
+    ne1, ne2 = len(_nonempty_sentence_indices(b1)), len(_nonempty_sentence_indices(b2))
+    if len(parts1) != ne1 or len(parts2) != ne2:
+        raise Aiv2Error("E_OP", "block text and imkana sentence counts do not match")
+    merged_text = t1 + t2
+    if split_text_sentences(merged_text) != parts1 + parts2:
+        raise Aiv2Error("E_OP", "cannot merge: first block must end at a sentence boundary")
+    if b1.get("metadata") != b2.get("metadata"):
+        raise Aiv2Error("E_OP", "cannot merge blocks with different imkana metadata")
+    body = copy.deepcopy(b1)
+    body["sentences"] = copy.deepcopy(sentences1) + copy.deepcopy(sentences2)
+    merged = copy.deepcopy(block1)
+    merged["text"] = merged_text
+    merged["language"] = lang1
+    merged["tuning"] = _merge_block_tuning(block1.get("tuning"), block2.get("tuning"))
+    store_imkana(merged, _encode_block_body(session, w1, body, encoding))
+    return merged
+
+
 def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") -> dict:
     """Apply ops in order; returns {applied:[...], touched_blocks:[...]}.
 
@@ -1107,6 +1383,8 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
     if encoding not in ("keep", "plain", "basic"):
         raise Aiv2Error("E_PARAM", "encoding must be keep, plain or basic")
     working = copy.deepcopy(doc)
+    if not isinstance(working.get("textblocks"), list):
+        raise Aiv2Error("E_PROJECT", "project is missing a textblocks list")
     cache: dict[int, dict] = {}
     chars: list[dict] | None = None
     touched_ids: set[int] = set()
@@ -1146,17 +1424,32 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
                          "orig_enc": wrapper.get("header", {}).get("encryption", "plain")}
         return cache[bi]
 
+    def reencode_block(block: dict) -> None:
+        """Apply an explicit output encoding to one block that is not cached."""
+        if encoding == "keep":
+            return
+        wrapper = project_imkana_wrapper(block)
+        if wrapper is None:
+            return
+        body = session.decode_imkana(wrapper)
+        store_imkana(block, _encode_block_body(session, wrapper, body, encoding))
+
     aliases = {
         "set_accent": "accent", "set_pause": "pause", "set_param": "param",
         "accent_param": "phrase_param", "set_phrase_param": "phrase_param",
         "eos": "ending", "sentence_end": "ending", "set_ending": "ending",
+        "set_accent_down": "accent_down", "accentdown": "accent_down",
+        "set_bound": "bound",
         "reading": "mora", "set_mora": "mora",
         "split_accent": "accent_split", "merge_accent": "accent_merge",
         "add_block": "block_add", "remove_block": "block_remove",
         "duplicate_block": "block_duplicate", "move_block": "block_move",
+        "split_block": "block_split", "split_block_sentences": "block_split",
+        "merge_block": "block_merge", "merge_blocks": "block_merge",
     }
-    block_ops = ("block_add", "block_remove", "block_duplicate", "block_move")
-    edit_ops = ("accent", "pause", "ending", "mora", "accent_split", "accent_merge",
+    block_ops = ("block_add", "block_remove", "block_duplicate", "block_move",
+                 "block_split", "block_merge")
+    edit_ops = ("accent", "accent_down", "bound", "pause", "ending", "mora", "accent_split", "accent_merge",
                 "param", "phrase_param", "text", "voice")
 
     for oi, op in enumerate(ops):
@@ -1168,7 +1461,7 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
             raise Aiv2Error("E_OP", f"op #{oi}: unknown op {op.get('op')!r}")
         if name in block_ops:
             flush_cache()
-            blocks = working.get("textblocks") or []
+            blocks = working["textblocks"]
             if name == "block_add":
                 text = op.get("text")
                 if not isinstance(text, str) or not text.strip():
@@ -1198,6 +1491,30 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
             bi = _pick_i(op.get("block", 0), "block")
             if not (0 <= bi < len(blocks)):
                 raise Aiv2Error("E_OP", f"op #{oi}: block index {bi} out of range")
+            if name == "block_split":
+                wrapper = project_imkana_wrapper(blocks[bi])
+                if wrapper is None:
+                    raise Aiv2Error("E_IMKANA", f"block {bi} has no imkana; open it in the Editor once first")
+                body = session.decode_imkana(wrapper)
+                new_blocks = split_block_by_sentence(
+                    blocks[bi], session, wrapper, body, encoding=encoding)
+                blocks[bi:bi + 1] = new_blocks
+                for nb in new_blocks:
+                    touched_ids.add(id(nb))
+                log.append({"op": name, "type": "block_split", "block": bi, "at": bi,
+                            "count": len(new_blocks),
+                            "texts": [b.get("text") for b in new_blocks]})
+                continue
+            if name == "block_merge":
+                if bi + 1 >= len(blocks):
+                    raise Aiv2Error("E_OP", f"op #{oi}: block {bi} has no next block to merge")
+                merged = merge_adjacent_blocks(
+                    blocks[bi], blocks[bi + 1], session, encoding=encoding)
+                blocks[bi:bi + 2] = [merged]
+                touched_ids.add(id(merged))
+                log.append({"op": name, "type": "block_merge", "block": bi,
+                            "with": bi + 1, "text": merged.get("text")})
+                continue
             if name == "block_remove":
                 if len(blocks) <= 1:
                     raise Aiv2Error("E_OP", f"op #{oi}: cannot remove the last text block")
@@ -1210,6 +1527,7 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
                 if not (0 <= at <= len(blocks)):
                     raise Aiv2Error("E_OP", f"op #{oi}: at index {at} out of range (0..{len(blocks)})")
                 dup = copy.deepcopy(blocks[bi])
+                reencode_block(dup)
                 blocks.insert(at, dup)
                 touched_ids.add(id(dup))
                 log.append({"op": name, "type": "block_duplicate", "block": bi, "at": at})
@@ -1223,7 +1541,7 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
                 log.append({"op": name, "type": "block_move", "block": bi, "to": to})
                 continue
         bi = _pick_i(op.get("block", 0), "block")
-        blocks = working.get("textblocks") or []
+        blocks = working["textblocks"]
         if not (0 <= bi < len(blocks)):
             raise Aiv2Error("E_OP", f"op #{oi}: block index {bi} out of range")
         block = blocks[bi]
@@ -1255,8 +1573,11 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
                     params["styles"] = checked or None
             # A text/voice op resets all tuning edits in this block by recompiling it.
             old_enc = entry["orig_enc"]
-            built = _recompile_block(session, text=new_text, character=new_ch,
-                                     params=params, language=language, encoding="plain")
+            built = build_block(
+                session, text=new_text, character=new_ch,
+                volume=params.get("volume"), speed=params.get("speed"),
+                pitch=params.get("pitch"), emph=params.get("emph"),
+                styles=params.get("styles"), language=language, encoding="plain")
             _replace_block_content(block, built, keep_text_meta=(name == "text"))
             new_wrapper = project_imkana_wrapper(block)
             cache[bi] = {"block": block, "wrapper": new_wrapper,
@@ -1268,6 +1589,10 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
             continue
         if name == "accent":
             r = _op_accent(entry["body"], op)
+        elif name == "accent_down":
+            r = _op_accent_down(entry["body"], op)
+        elif name == "bound":
+            r = _op_bound(entry["body"], op)
         elif name == "pause":
             r = _op_pause(entry["body"], op)
         elif name == "ending":
@@ -1293,7 +1618,7 @@ def apply_ops(doc: dict, session, ops: list[dict], *, encoding: str = "keep") ->
     flush_cache()
     doc.clear()
     doc.update(working)
-    final_blocks = working.get("textblocks") or []
+    final_blocks = working["textblocks"]
     touched_blocks = [i for i, b in enumerate(final_blocks) if id(b) in touched_ids]
     return {"applied": log, "touched_blocks": touched_blocks}
 

@@ -60,6 +60,9 @@ def _from_short_array(a: array.array) -> bytes:
 
 
 def pcm_seconds(pcm: bytes, sample_rate: int) -> float:
+    if not isinstance(sample_rate, int) or isinstance(sample_rate, bool) or sample_rate <= 0:
+        raise Aiv2Error("E_AUDIO", "sample rate must be a positive integer")
+    _as_short_array(pcm)
     return len(pcm) / 2.0 / sample_rate
 
 
@@ -106,6 +109,7 @@ def apply_gain(pcm: bytes, db: float) -> tuple[bytes, int]:
     """Apply a constant dB gain to 16-bit PCM. Returns (pcm, clipped_samples)."""
     if not math.isfinite(db):
         raise Aiv2Error("E_AUDIO", "gain must be finite")
+    arr = _as_short_array(pcm)
     if db == 0.0:
         return pcm, 0
     try:
@@ -114,7 +118,6 @@ def apply_gain(pcm: bytes, db: float) -> tuple[bytes, int]:
         raise Aiv2Error("E_ARG", f"gain {db} dB is too large") from exc
     if not math.isfinite(factor):
         raise Aiv2Error("E_ARG", f"gain {db} dB is too large")
-    arr = _as_short_array(pcm)
     clipped = 0
     for i, x in enumerate(arr):
         v = int(round(x * factor))
@@ -141,6 +144,12 @@ def concat_pcm(parts: list[bytes], gap_ms: float = 0.0, sample_rate: int = 48000
 
 
 def write_wav(path: Path, pcm: bytes, sample_rate: int, channels: int = 1) -> None:
+    if len(pcm) % 2:
+        raise Aiv2Error("E_AUDIO", "PCM byte length is not even (expected 16-bit samples)")
+    if not isinstance(sample_rate, int) or isinstance(sample_rate, bool) or sample_rate <= 0:
+        raise Aiv2Error("E_AUDIO", "sample rate must be a positive integer")
+    if not isinstance(channels, int) or isinstance(channels, bool) or channels < 1:
+        raise Aiv2Error("E_AUDIO", "channels must be a positive integer")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -182,7 +191,10 @@ def encode_to(path: Path, pcm: bytes, src_rate: int, fmt: str, *,
         raise Aiv2Error("E_ARG", f"unsupported export format: {fmt}")
     out_rate = sample_rate or src_rate
     ext = FORMATS[fmt]
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise Aiv2Error("E_OUTPUT", f"cannot create directory for {path}: {exc}") from exc
 
     # Native-style PCM WAV can be written without any external tool.
     if fmt == "wav" and (sample_rate is None or sample_rate == src_rate) and channels == 1:

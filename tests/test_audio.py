@@ -10,7 +10,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from aiv2 import audio  # noqa: E402
+from aiv2 import Aiv2Error, audio  # noqa: E402
 
 
 def pcm(values):
@@ -74,6 +74,25 @@ class AudioTests(unittest.TestCase):
                 self.assertEqual(w.getframerate(), 48000)
                 self.assertEqual(w.getnchannels(), 1)
                 self.assertEqual(w.getsampwidth(), 2)
+
+    def test_invalid_pcm_rates_and_output_parent_are_structured_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad.wav"
+            with self.assertRaises(Aiv2Error):
+                audio.apply_gain(b"\x01\x02\x03", 0.0)
+            with self.assertRaises(Aiv2Error):
+                audio.write_wav(p, b"\x01\x02\x03", 48000)
+            self.assertFalse(p.exists())
+            for rate in (0, -1):
+                with self.assertRaises(Aiv2Error):
+                    audio.pcm_seconds(b"\x00\x00", rate)
+                with self.assertRaises(Aiv2Error):
+                    audio.write_wav(p, b"\x00\x00", rate)
+            not_dir = Path(td) / "not-a-dir"
+            not_dir.write_text("x", encoding="utf-8")
+            with self.assertRaises(Aiv2Error) as cm:
+                audio.encode_to(not_dir / "a.wav", b"\x00\x00", 48000, "wav")
+            self.assertEqual(cm.exception.code, "E_OUTPUT")
 
 
 if __name__ == "__main__":
